@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-sign"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.87"   # measured: oxrdf/oxrdfio/oxttl 0.x require 1.87; clippy + test pass on 1.87
 license = "MIT OR Apache-2.0"
@@ -12,9 +12,9 @@ keywords = ["ikigai", "roc", "ed25519", "signature", "rdf"]
 categories = ["cryptography", "web-programming"]
 
 [dependencies]
-# Core 0.4.0: scope opacity, structured denials; the cascade.
+# Core 0.5 cascade: 0.5.7 enables clean reuse by default.
 # The public module API uses these core types, so hosts must use the same release line.
-ikigai-core = "0.4.0"
+ikigai-core = "0.5.7"
 async-trait = "0.1"
 
 # Ed25519 (RFC 8032, deterministic signatures) over standard PKCS8/SPKI keys. `pkcs8`+`pem`
@@ -82,8 +82,8 @@ futures = "0.3" # block_on for the async endpoint tests
 # DATATYPES and FAILURES on by default (Suite::vocabulary is published from 0.11.0), 0.12.0
 # BODIES and BODY-INPUTS on by default (Suite::body_space). 0.14.0 uses core 0.3.0
 # and delivers BODY-INPUTS content under the caller's capability (ledger #2965);
-# 0.15.0 uses core 0.4.0.
-ikigai-conformance = "0.15.0"
+# 0.15.0 uses core 0.4.0; 0.16.0 uses core 0.5 and updates report coverage text.
+ikigai-conformance = "0.16.0"
 # A second, independent base58-btc implementation (`base-x` underneath, not `bs58`): a key
 # encoded here must decode there, and the reverse (src/multikey.rs tests). Pinned to 0.9.2:
 # 0.9.3 adds `base45` 3.2, which needs a newer compiler than this crate's rust-version (1.87)

@@ -269,6 +269,10 @@ signature it returns is the `proofValue` once multibase-encoded. The published v
 tested against are committed in [`tests/vector/`](tests/vector/) with LF line endings, so the
 Python and TypeScript faces can pin the same files.
 
+## 0.7.0 (core 0.5 cascade)
+
+- Moved to ikigai-core 0.5.7 and ikigai-conformance 0.16.0.
+
 ## 0.6.2 (Multibase, Multikey and did:key)
 
 - Adds `ikigai_sign::multikey` (above). Sign and verify are unchanged.
