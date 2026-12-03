@@ -119,6 +119,7 @@
 #![forbid(unsafe_code)]
 
 pub mod multikey;
+mod pq;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -233,6 +234,74 @@ pub const SIG_CONTENT_HASH: &str = "https://ikigai-rs.dev/ns/sign#contentHash";
 /// than from a copy of the string.
 pub const HASH_ALG_SHA256: &str = "sha256";
 
+/// `sig:algorithm` for **ML-DSA-65** (FIPS 204, parameter set ML-DSA-65), since 0.7.1.
+///
+/// The signature-graph carries, for this algorithm:
+///
+/// - `sig:signer`: the base64 of the raw FIPS 204 public key encoding (`pkEncode`),
+///   [`ML_DSA_65_PUBLIC_KEY_LEN`] bytes;
+/// - `sig:value`: the base64 of the FIPS 204 signature encoding (`sigEncode`),
+///   [`ML_DSA_65_SIGNATURE_LEN`] bytes, made with FIPS 204's deterministic variant and an
+///   empty context string, so the same `(message, key)` gives the same graph.
+///
+/// The algorithm is read from this literal, never inferred from those lengths.
+///
+/// ```
+/// assert_eq!(ikigai_sign::ALG_ML_DSA_65, "ML-DSA-65");
+/// ```
+pub const ALG_ML_DSA_65: &str = "ML-DSA-65";
+
+/// `sig:algorithm` for the **hybrid** of Ed25519 and ML-DSA-65, since 0.7.1: valid only if
+/// BOTH signatures verify, for the transition to post-quantum signatures.
+///
+/// Both keys sign `M' = HYBRID_LABEL || 0x00 || SHA-512(M)` (see [`HYBRID_LABEL`]), where `M`
+/// is the message. The signature-graph carries:
+///
+/// - `sig:signer`: base64 of the Ed25519 public key (32 bytes) followed by the ML-DSA-65
+///   public key ([`ML_DSA_65_PUBLIC_KEY_LEN`] bytes), 1,984 bytes in all;
+/// - `sig:value`: base64 of the Ed25519 signature `R || S` (64 bytes) followed by the
+///   ML-DSA-65 signature ([`ML_DSA_65_SIGNATURE_LEN`] bytes), 3,373 bytes in all.
+///
+/// The split points come from this algorithm id, never from a length.
+///
+/// ```
+/// assert_eq!(ikigai_sign::ALG_ED25519_ML_DSA_65, "Ed25519+ML-DSA-65");
+/// ```
+pub const ALG_ED25519_ML_DSA_65: &str = "Ed25519+ML-DSA-65";
+
+/// The domain label at the start of the hybrid's signed message (see
+/// [`ALG_ED25519_ML_DSA_65`]). It keeps the Ed25519 half of a hybrid signature from verifying
+/// as a plain Ed25519 signature over the message, and the same for the ML-DSA-65 half.
+///
+/// ```
+/// assert_eq!(ikigai_sign::HYBRID_LABEL, "ikigai-sign/Ed25519+ML-DSA-65/SHA-512");
+/// ```
+pub const HYBRID_LABEL: &str = "ikigai-sign/Ed25519+ML-DSA-65/SHA-512";
+
+/// The byte length of an ML-DSA-65 public key in `sig:signer` (FIPS 204 `pkEncode`).
+///
+/// ```
+/// use ml_dsa::{MlDsa65, SigningKey};
+///
+/// let key = SigningKey::<MlDsa65>::from_seed(&[7u8; 32].into());
+/// let public = key.expanded_key().verifying_key().encode();
+/// assert_eq!(public.len(), ikigai_sign::ML_DSA_65_PUBLIC_KEY_LEN);
+/// assert_eq!(ikigai_sign::ML_DSA_65_PUBLIC_KEY_LEN, 1952);
+/// ```
+pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
+
+/// The byte length of an ML-DSA-65 signature in `sig:value` (FIPS 204 `sigEncode`).
+///
+/// ```
+/// use ml_dsa::{MlDsa65, SigningKey};
+///
+/// let key = SigningKey::<MlDsa65>::from_seed(&[7u8; 32].into());
+/// let sig = key.expanded_key().sign_deterministic(b"message", &[]).unwrap();
+/// assert_eq!(sig.encode().len(), ikigai_sign::ML_DSA_65_SIGNATURE_LEN);
+/// assert_eq!(ikigai_sign::ML_DSA_65_SIGNATURE_LEN, 3309);
+/// ```
+pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
+
 /// `rdf:type`.
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 /// The RDF namespace, for the emitted `@prefix rdf:` line.
@@ -309,6 +378,8 @@ fn to_hex(bytes: &[u8]) -> String {
 enum AnySigner {
     Ed25519(Box<SigningKey>),
     Es256(Box<P256SigningKey>),
+    MlDsa65(Box<pq::MlSigningKey>),
+    Hybrid(Box<SigningKey>, Box<pq::MlSigningKey>),
 }
 
 impl AnySigner {
@@ -320,6 +391,15 @@ impl AnySigner {
     /// prime256v1 -genkey` writes, which this crate's documentation has long named as a usable
     /// recipe (it was not, until ledger #857). See [`parse_p256_sec1`].
     fn parse(bytes: &[u8]) -> Result<AnySigner, String> {
+        // A hybrid key is PEM with two `PRIVATE KEY` blocks; checked first, so its Ed25519
+        // half is never read alone as a plain Ed25519 key.
+        if let Some(blocks) = pq::hybrid_blocks(bytes, "PRIVATE KEY") {
+            let (ed, ml) = pq::parse_hybrid_private(&blocks)?;
+            return Ok(AnySigner::Hybrid(Box::new(ed), Box::new(ml)));
+        }
+        if let Some(k) = pq::parse_ml_private(bytes) {
+            return Ok(AnySigner::MlDsa65(Box::new(k)));
+        }
         let ed = match as_pem(bytes) {
             Some(pem) => SigningKey::from_pkcs8_pem(pem),
             None => SigningKey::from_pkcs8_der(bytes),
@@ -347,8 +427,9 @@ impl AnySigner {
                 .map_err(|e| format!("not a usable SEC1 P-256 (ES256) private key: {e}"));
         }
         Err(format!(
-            "not a PKCS8 Ed25519, PKCS8 P-256 or SEC1 P-256 (ES256) private key \
-             (P-256 PKCS8 parse: {pkcs8_err})"
+            "not a PKCS8 Ed25519, PKCS8 ML-DSA-65, PKCS8 P-256 or SEC1 P-256 (ES256) \
+             private key, nor an Ed25519 + ML-DSA-65 hybrid key file (P-256 PKCS8 parse: \
+             {pkcs8_err})"
         ))
     }
 
@@ -357,6 +438,8 @@ impl AnySigner {
         match self {
             AnySigner::Ed25519(_) => ALG_ED25519,
             AnySigner::Es256(_) => ALG_ES256,
+            AnySigner::MlDsa65(_) => ALG_ML_DSA_65,
+            AnySigner::Hybrid(..) => ALG_ED25519_ML_DSA_65,
         }
     }
 
@@ -374,6 +457,72 @@ impl AnySigner {
                 ))
             }
             AnySigner::Es256(k) => es256_encode(k, k.sign(message)),
+            AnySigner::MlDsa65(_) | AnySigner::Hybrid(..) => {
+                let mut state = self.one_pass().ok_or("no one-pass signer")?;
+                state.update(message);
+                state.finish()
+            }
+        }
+    }
+
+    /// The one-pass signing state for the post-quantum algorithms (`None` for the others).
+    fn one_pass(&self) -> Option<OnePass<'_>> {
+        match self {
+            AnySigner::MlDsa65(k) => {
+                let pk = pq::ml_public_bytes(&k.verifying_key());
+                Some(OnePass::MlDsa65 {
+                    key: k,
+                    mu: pq::Mu::new(&pk),
+                    pk,
+                })
+            }
+            AnySigner::Hybrid(ed, ml) => Some(OnePass::Hybrid {
+                ed,
+                ml,
+                prehash: Sha512::new(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A post-quantum signature in progress: the message is fed once, chunk by chunk, then signed.
+/// Shared by the bytes path and the body path, so the two emit the same literals.
+enum OnePass<'a> {
+    MlDsa65 {
+        key: &'a pq::MlSigningKey,
+        mu: pq::Mu,
+        pk: Vec<u8>,
+    },
+    Hybrid {
+        ed: &'a SigningKey,
+        ml: &'a pq::MlSigningKey,
+        prehash: Sha512,
+    },
+}
+
+impl OnePass<'_> {
+    fn update(&mut self, chunk: &[u8]) {
+        match self {
+            OnePass::MlDsa65 { mu, .. } => mu.update(chunk),
+            OnePass::Hybrid { prehash, .. } => prehash.update(chunk),
+        }
+    }
+
+    /// `(base64 signature, base64 public key)`, as [`AnySigner::sign`] returns them.
+    fn finish(self) -> Result<(String, String), String> {
+        match self {
+            OnePass::MlDsa65 { key, mu, pk } => Ok((
+                B64.encode(pq::ml_sign_mu(key, &mu.finish())),
+                B64.encode(pk),
+            )),
+            OnePass::Hybrid { ed, ml, prehash } => Ok((
+                B64.encode(pq::hybrid_sign(ed, ml, prehash)?),
+                B64.encode(pq::hybrid_public_bytes(
+                    &ed.verifying_key(),
+                    &ml.verifying_key(),
+                )),
+            )),
         }
     }
 }
@@ -411,19 +560,46 @@ fn parse_ed25519_public(bytes: &[u8]) -> Result<VerifyingKey, String> {
         None => VerifyingKey::from_public_key_der(bytes)
             .map_err(|e| format!("not a valid SPKI Ed25519 public key (DER): {e}")),
     };
-    parsed.map_err(|e| match p256_public(bytes) {
-        Ok(_) => wrong_algorithm_key(ALG_ED25519, "a P-256 (ES256)"),
-        Err(_) => e,
+    parsed.map_err(|e| match name_public_key(bytes) {
+        Some(kind) => wrong_algorithm_key(ALG_ED25519, kind),
+        None => e,
     })
+}
+
+/// What kind of well-formed public key `bytes` is, among those this module reads, for the
+/// wrong-algorithm message; `None` if it is none of them. A hybrid key file is checked first,
+/// because its first block alone would read as a single key.
+fn name_public_key(bytes: &[u8]) -> Option<&'static str> {
+    if pq::hybrid_blocks(bytes, "PUBLIC KEY").is_some() {
+        return Some("an Ed25519 + ML-DSA-65 hybrid");
+    }
+    if ed25519_public(bytes).is_ok() {
+        Some("an Ed25519")
+    } else if p256_public(bytes).is_ok() {
+        Some("a P-256 (ES256)")
+    } else if pq::parse_ml_public(bytes).is_some() {
+        Some("an ML-DSA-65")
+    } else {
+        None
+    }
+}
+
+/// Parse an ML-DSA-65 SPKI public key (PEM or DER), naming a key of another algorithm.
+fn parse_ml_dsa_65_public(bytes: &[u8]) -> Result<pq::MlPublicKey, String> {
+    if let Some(kind) = name_public_key(bytes).filter(|k| *k != "an ML-DSA-65") {
+        return Err(wrong_algorithm_key(ALG_ML_DSA_65, kind));
+    }
+    pq::parse_ml_public(bytes)
+        .ok_or_else(|| "not a valid SPKI ML-DSA-65 public key (PEM or DER)".to_string())
 }
 
 /// Parse SPKI P-256 **public** key material — PEM or DER. Clear message on failure; no panic.
 ///
 /// A well-formed key of the OTHER algorithm is named as such (see [`wrong_algorithm_key`]).
 fn parse_p256_public(bytes: &[u8]) -> Result<P256VerifyingKey, String> {
-    p256_public(bytes).map_err(|e| match ed25519_public(bytes) {
-        Ok(_) => wrong_algorithm_key(ALG_ES256, "an Ed25519"),
-        Err(_) => e,
+    p256_public(bytes).map_err(|e| match name_public_key(bytes) {
+        Some(kind) => wrong_algorithm_key(ALG_ES256, kind),
+        None => e,
     })
 }
 
@@ -843,6 +1019,11 @@ fn verify_message(message: &[u8], fields: &SigFields, key_bytes: &[u8]) -> Resul
     match fields.algorithm.as_str() {
         ALG_ED25519 => verify_ed25519(message, fields, key_bytes),
         ALG_ES256 => verify_es256(message, fields, key_bytes),
+        ALG_ML_DSA_65 | ALG_ED25519_ML_DSA_65 => {
+            let mut check = prepare_check(fields, key_bytes)?;
+            check.update(message);
+            Ok(check.finish())
+        }
         other => Ok(unsupported_algorithm_verdict(other)),
     }
 }
@@ -861,7 +1042,8 @@ fn unsupported_hash_verdict(tag: &str) -> Verdict {
 fn unsupported_algorithm_verdict(algorithm: &str) -> Verdict {
     Verdict::Invalid {
         reason: format!(
-            "unsupported algorithm `{algorithm}` (this module verifies {ALG_ED25519}, {ALG_ES256})"
+            "unsupported algorithm `{algorithm}` (this module verifies {ALG_ED25519}, {ALG_ES256}, \
+             {ALG_ML_DSA_65} and {ALG_ED25519_ML_DSA_65})"
         ),
     }
 }
@@ -1057,6 +1239,26 @@ async fn sign_body(message: Body, arg: &str, signer: &AnySigner) -> CoreResult<S
                 &content_hash,
             ))
         }
+        // ML-DSA-65 and the hybrid read the message once (see `OnePass`).
+        AnySigner::MlDsa65(_) | AnySigner::Hybrid(..) => {
+            let mut state = signer
+                .one_pass()
+                .ok_or_else(|| fail("no one-pass signer".into()))?;
+            let mut digest = Sha256::new();
+            read_pass(message, |chunk| {
+                digest.update(chunk);
+                state.update(chunk);
+            })
+            .await?;
+            let content_hash = format!("{HASH_ALG_SHA256}:{}", to_hex(&digest.finalize()));
+            let (sig_b64, signer_b64) = state.finish().map_err(fail)?;
+            Ok(render_graph(
+                signer.algorithm(),
+                &sig_b64,
+                &signer_b64,
+                &content_hash,
+            ))
+        }
     }
 }
 
@@ -1182,6 +1384,22 @@ enum Check {
         signature: P256Signature,
         signer_b64: String,
     },
+    /// ML-DSA-65: `mu` runs over the message as it streams.
+    MlDsa65 {
+        key: Box<pq::MlPublicKey>,
+        signature: Box<pq::MlSignature>,
+        mu: pq::Mu,
+        signer_b64: String,
+    },
+    /// The hybrid: SHA-512 runs over the message; both halves are checked at the end.
+    Hybrid {
+        ed: Box<VerifyingKey>,
+        ml: Box<pq::MlPublicKey>,
+        ed_signature: Box<Signature>,
+        ml_signature: Box<pq::MlSignature>,
+        prehash: Sha512,
+        signer_b64: String,
+    },
     /// A verdict reached from the graph and key alone (a different signer, a high-S
     /// signature, an unsupported algorithm, a signature that cannot verify for any message).
     Decided(Verdict),
@@ -1245,7 +1463,115 @@ fn prepare_check(fields: &SigFields, key_bytes: &[u8]) -> Result<Check, String> 
                 signer_b64: provided,
             })
         }
+        ALG_ML_DSA_65 => {
+            let key = parse_ml_dsa_65_public(key_bytes)?;
+            let pk = pq::ml_public_bytes(&key);
+            let provided = B64.encode(&pk);
+            if let Some(v) = signer_mismatch(fields, &provided) {
+                return Ok(Check::Decided(v));
+            }
+            let sig_bytes =
+                pq::decode_value(&fields.value_b64, ML_DSA_65_SIGNATURE_LEN, ALG_ML_DSA_65)?;
+            let Some(signature) = pq::ml_signature(&sig_bytes) else {
+                return Ok(does_not_verify());
+            };
+            Ok(Check::MlDsa65 {
+                key: Box::new(key),
+                signature: Box::new(signature),
+                mu: pq::Mu::new(&pk),
+                signer_b64: provided,
+            })
+        }
+        ALG_ED25519_ML_DSA_65 => {
+            let (ed, ml) = pq::parse_hybrid_public(key_bytes)?;
+            let provided = B64.encode(pq::hybrid_public_bytes(&ed, &ml));
+            if let Some(v) = signer_mismatch(fields, &provided) {
+                return Ok(Check::Decided(v));
+            }
+            let sig_bytes = pq::decode_value(
+                &fields.value_b64,
+                64 + ML_DSA_65_SIGNATURE_LEN,
+                ALG_ED25519_ML_DSA_65,
+            )?;
+            let (ed_bytes, ml_bytes) = sig_bytes.split_at(64);
+            let (Ok(ed_signature), Some(ml_signature)) =
+                (Signature::from_slice(ed_bytes), pq::ml_signature(ml_bytes))
+            else {
+                return Ok(does_not_verify());
+            };
+            Ok(Check::Hybrid {
+                ed: Box::new(ed),
+                ml: Box::new(ml),
+                ed_signature: Box::new(ed_signature),
+                ml_signature: Box::new(ml_signature),
+                prehash: Sha512::new(),
+                signer_b64: provided,
+            })
+        }
         other => Ok(Check::Decided(unsupported_algorithm_verdict(other))),
+    }
+}
+
+impl Check {
+    /// Feed a chunk of the message to a post-quantum check (the others are fed in
+    /// [`verify_body`]).
+    fn update(&mut self, chunk: &[u8]) {
+        match self {
+            Check::MlDsa65 { mu, .. } => mu.update(chunk),
+            Check::Hybrid { prehash, .. } => prehash.update(chunk),
+            _ => {}
+        }
+    }
+
+    /// The verdict of a post-quantum check, once the whole message was fed. Strict like the
+    /// other two: the hybrid is `valid` only if BOTH halves verify (Ed25519 by
+    /// `verify_strict`), and an `invalid` verdict says which half failed.
+    fn finish(self) -> Verdict {
+        let failed = |which: &str| Verdict::Invalid {
+            reason: format!("{DOES_NOT_VERIFY} (the {which} signature fails)"),
+        };
+        match self {
+            Check::Decided(verdict) => verdict,
+            Check::MlDsa65 {
+                key,
+                signature,
+                mu,
+                signer_b64,
+            } => match key.verify_mu(&mu.finish(), &signature) {
+                true => Verdict::Valid {
+                    algorithm: ALG_ML_DSA_65.to_string(),
+                    signer_b64,
+                },
+                false => Verdict::Invalid {
+                    reason: DOES_NOT_VERIFY.to_string(),
+                },
+            },
+            Check::Hybrid {
+                ed,
+                ml,
+                ed_signature,
+                ml_signature,
+                prehash,
+                signer_b64,
+            } => {
+                let m = pq::hybrid_message(prehash);
+                let ed_ok = ed.verify_strict(&m, &ed_signature).is_ok();
+                let ml_ok = ml.verify_with_context(&m, &[], &ml_signature);
+                match (ed_ok, ml_ok) {
+                    (true, true) => Verdict::Valid {
+                        algorithm: ALG_ED25519_ML_DSA_65.to_string(),
+                        signer_b64,
+                    },
+                    (false, true) => failed("Ed25519"),
+                    (true, false) => failed("ML-DSA-65"),
+                    (false, false) => failed("Ed25519 and the ML-DSA-65"),
+                }
+            }
+            // Ed25519 and ES256 are finished in `verify_body`; never reached.
+            Check::Ed25519 { .. } | Check::Es256 { .. } => Verdict::Invalid {
+                reason: DOES_NOT_VERIFY.to_string(),
+            },
+        }
     }
 }
 
@@ -1272,8 +1598,10 @@ async fn verify_body(
     let mut digest = Sha256::new();
     read_pass(message, |chunk| {
         digest.update(chunk);
-        if let Ok(Check::Ed25519 { verifier, .. }) = &mut check {
-            verifier.update(chunk);
+        match &mut check {
+            Ok(Check::Ed25519 { verifier, .. }) => verifier.update(chunk),
+            Ok(pq) => pq.update(chunk),
+            Err(_) => {}
         }
     })
     .await?;
@@ -1288,7 +1616,7 @@ async fn verify_body(
         }));
     }
     Ok(check.map(|check| match check {
-        Check::Decided(verdict) => verdict,
+        pq @ (Check::Decided(_) | Check::MlDsa65 { .. } | Check::Hybrid { .. }) => pq.finish(),
         Check::Ed25519 {
             verifier,
             order_ok,
@@ -1407,7 +1735,7 @@ impl Endpoint for Sign {
 
     fn describe(&self) -> Description {
         Description::new("sign")
-            .title("Sign (RDF signature-graph, Ed25519 or ES256)")
+            .title("Sign (RDF signature-graph, Ed25519, ES256, ML-DSA-65 or the hybrid)")
             .summary(
                 "Sign bytes with a kernel-resolved PKCS8 private key, emitting a DETERMINISTIC \
                  RDF signature-graph (text/turtle): a sig:Signature with sig:algorithm, \
@@ -1511,7 +1839,7 @@ impl Endpoint for Verify {
 
     fn describe(&self) -> Description {
         Description::new("verify")
-            .title("Verify (RDF signature-graph, Ed25519 or ES256)")
+            .title("Verify (RDF signature-graph, Ed25519, ES256, ML-DSA-65 or the hybrid)")
             .summary(
                 "Verify bytes against an RDF signature-graph with a kernel-resolved SPKI public \
                  key. Pass the bytes as `in`, the signature-graph as `sig` (or pipe it as \

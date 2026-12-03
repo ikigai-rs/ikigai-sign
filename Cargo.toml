@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-sign"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 rust-version = "1.87"   # measured: oxrdf/oxrdfio/oxttl 0.x require 1.87; clippy + test pass on 1.87
 license = "MIT OR Apache-2.0"
@@ -40,6 +40,20 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8
 # up); named directly because p256 re-exports neither `EcPrivateKey` nor `EcParameters`, and
 # reading the key's curve parameter is the check p256's own SEC1 loader skips. Pure Rust.
 sec1 = { version = "0.7.3", default-features = false, features = ["der", "pem"] }
+
+# ML-DSA-65 (FIPS 204), the post-quantum algorithm, alone and in the Ed25519 + ML-DSA-65
+# hybrid. RustCrypto's pure-Rust `ml-dsa` rather than `aws-lc-rs`: this crate has a wasm face
+# (CI's `clippy (wasm lib)` job), and aws-lc-rs needs a C toolchain and does not build for
+# wasm32-unknown-unknown. `ml-dsa` is 0.1.x and not yet audited; its FIPS 204 behavior is
+# pinned here by known-answer tests (src/tests.rs). Default features off: `getrandom` is
+# dropped because this module never generates keys and signs with the deterministic variant.
+# `pkcs8` reads the RFC 9881 seed-form private key and the SPKI public key.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
+
+# SHAKE256 for ML-DSA's message representative mu (FIPS 204 "external mu"), so a streamed
+# message is signed and verified in one pass without being held whole. Same RustCrypto
+# `digest` 0.10 line as sha2; pure Rust, wasm-clean.
+sha3 = "0.10"
 
 # SHA-256 for `sig:contentHash` (RustCrypto, pure Rust, wasm-clean).
 sha2 = "0.10"
