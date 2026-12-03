@@ -269,6 +269,39 @@ signature it returns is the `proofValue` once multibase-encoded. The published v
 tested against are committed in [`tests/vector/`](tests/vector/) with LF line endings, so the
 Python and TypeScript faces can pin the same files.
 
+## Post-quantum: ML-DSA-65 and the Ed25519 + ML-DSA-65 hybrid
+
+Since 0.7.1 the key may also be an **ML-DSA-65** (FIPS 204) key, or a **hybrid** key file
+holding one Ed25519 and one ML-DSA-65 key. The algorithm still follows the key and is written
+in `sig:algorithm`; verification reads it from there, never from a length.
+
+| `sig:algorithm` | `sig:signer` (base64 of) | `sig:value` (base64 of) | Signed message |
+|---|---|---|---|
+| `ML-DSA-65` | the 1,952-byte FIPS 204 public key | the 3,309-byte FIPS 204 signature | the message (deterministic variant, empty context) |
+| `Ed25519+ML-DSA-65` | the 32-byte Ed25519 key, then the 1,952-byte ML-DSA-65 key | the 64-byte Ed25519 signature, then the 3,309-byte ML-DSA-65 signature | `ikigai-sign/Ed25519+ML-DSA-65/SHA-512`, a zero byte, then the SHA-512 of the message |
+
+- An ML-DSA-65 private key is PKCS8 in the seed form (RFC 9881), PEM or DER; the public key is
+  SPKI. With OpenSSL 3.5: `openssl genpkey -algorithm ML-DSA-65 -provparam
+  ml-dsa.output_formats=seed-only -out ml.pem` and `openssl pkey -in ml.pem -pubout`.
+- A hybrid private key is PEM text with two `PRIVATE KEY` blocks, one Ed25519 and one
+  ML-DSA-65, in either order (`cat ed.pem ml.pem`); its public key is the two `PUBLIC KEY`
+  blocks the same way. The hybrid is `valid` only if **both** signatures verify, and an
+  `invalid` verdict says which one failed. The label keeps either half from verifying as a
+  plain signature over the message.
+- Both sign and verify in one pass over the message, so a one-shot streamed body is accepted.
+- The implementation is RustCrypto's pure-Rust `ml-dsa` 0.1 (not yet audited), chosen because
+  this crate builds for `wasm32-unknown-unknown` and `aws-lc-rs` does not. Its output is pinned
+  by known-answer tests against the LAMPS example key and FIPS 204 deterministic signing.
+
+## 0.7.1 (ML-DSA-65 and the hybrid)
+
+- Adds the `ML-DSA-65` and `Ed25519+ML-DSA-65` algorithms (above) and the public constants
+  `ALG_ML_DSA_65`, `ALG_ED25519_ML_DSA_65`, `HYBRID_LABEL`, `ML_DSA_65_PUBLIC_KEY_LEN` and
+  `ML_DSA_65_SIGNATURE_LEN`. Additive: Ed25519 and ES256 graphs are written and verified
+  exactly as before, pinned by graphs from 0.7.0 in `tests/vector/v0.7.0/`.
+- A wrong-algorithm public key is now named for ML-DSA-65 and hybrid keys too. The list of
+  algorithms in the unsupported-algorithm verdict and in the private-key parse error grew.
+
 ## 0.7.0 (core 0.5 cascade)
 
 - Moved to ikigai-core 0.5.7 and ikigai-conformance 0.16.0.

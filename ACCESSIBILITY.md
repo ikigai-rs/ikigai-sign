@@ -31,6 +31,9 @@ This is a library: two endpoints a host binds. Everything it emits is text, all 
   (`urn:sign:verify: not a valid SPKI Ed25519 public key (PEM): …`). A well-formed public key
   of the other algorithm is named as such: `the public key is a P-256 (ES256) key, but the
   signature-graph's sig:algorithm is Ed25519; verify with the signer's Ed25519 public key`.
+  The same sentence names ML-DSA-65 and Ed25519 + ML-DSA-65 hybrid keys (since 0.7.1). An
+  `invalid` hybrid verdict says which half failed: `signature does not verify against the
+  provided public key (the ML-DSA-65 signature fails)`.
 
 - **Encoding refusals** from `ikigai_sign::multikey` (`MultikeyError`'s display): one
   sentence that starts `not ` and says what was expected, such as `not a base58-btc multibase

@@ -1,0 +1,7 @@
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix sig: <https://ikigai-rs.dev/ns/sign#> .
+<urn:sign:sha256:4d97307082f448c0190eb42d6171bece860422de084557d013032b6dd5c48c1c> rdf:type sig:Signature .
+<urn:sign:sha256:4d97307082f448c0190eb42d6171bece860422de084557d013032b6dd5c48c1c> sig:algorithm "Ed25519" .
+<urn:sign:sha256:4d97307082f448c0190eb42d6171bece860422de084557d013032b6dd5c48c1c> sig:signer "a9JuLzyLESJBF9LPZZ4RJk13iu5OhgKvLRQ3q0oQ4pE=" .
+<urn:sign:sha256:4d97307082f448c0190eb42d6171bece860422de084557d013032b6dd5c48c1c> sig:value "gEye5gKc/EzqJb0RqKbI+e5gjeHWi06O8FUjOmE06nR9iw3onsbNsJky+Q2G4SCDOnx6SuP8JEsANaX82/+tDw==" .
+<urn:sign:sha256:4d97307082f448c0190eb42d6171bece860422de084557d013032b6dd5c48c1c> sig:contentHash "sha256:4455eca56d9b27499d8ade50679b2e359e12d45dc9990799764c95e19b225288" .

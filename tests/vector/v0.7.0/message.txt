@@ -1,0 +1,1 @@
+ikigai-sign v0.7.0 fixture: a signature-graph kept and re-verified for years

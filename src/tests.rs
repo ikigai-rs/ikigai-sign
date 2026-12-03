@@ -1840,3 +1840,325 @@ fn both_actions_declare_their_failure_classes() {
         );
     }
 }
+
+// ---- ML-DSA-65 and the Ed25519 + ML-DSA-65 hybrid (ledger #4707) ---------------------------
+
+/// The ML-DSA-65 example key of the LAMPS ML-DSA certificates work (RFC 9881's examples,
+/// <https://github.com/lamps-wg/dilithium-certificates/tree/main/examples>): the seed is the
+/// bytes 0x00..=0x1f, in the seed-only PKCS8 form, and its published public key.
+const ML_PRIV: &str = include_str!("../tests/vector/ml-dsa-65/seed.priv.pem");
+const ML_PUB: &str = include_str!("../tests/vector/ml-dsa-65/public.pem");
+
+/// A hybrid key file: the Ed25519 key K1 and the ML-DSA-65 example key, as two PEM blocks.
+fn hybrid_priv() -> String {
+    format!("{K1_PRIV}{ML_PRIV}")
+}
+fn hybrid_pub() -> String {
+    format!("{ML_PUB}{K1_PUB}") // either order is accepted
+}
+
+/// A second ML-DSA-65 public key (seed 0x09 * 32), as SPKI DER: the "wrong key".
+fn other_ml_pub() -> Vec<u8> {
+    use ml_dsa::pkcs8::spki::EncodePublicKey;
+    let key = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&[9u8; 32].into());
+    let der = key
+        .expanded_key()
+        .verifying_key()
+        .to_public_key_der()
+        .unwrap();
+    der.as_bytes().to_vec()
+}
+
+fn verify_pure(message: &[u8], graph: &str, key: impl AsRef<[u8]>) -> Result<String, String> {
+    let fields = parse_sig_graph(graph)?;
+    verify_message(message, &fields, key.as_ref()).map(|v| v.render())
+}
+
+fn field(graph: &str, name: &str) -> Vec<u8> {
+    let fields = parse_sig_graph(graph).unwrap();
+    let b64 = match name {
+        "signer" => fields.signer_b64.unwrap(),
+        _ => fields.value_b64,
+    };
+    B64.decode(b64).unwrap()
+}
+
+/// Known answer: the example seed's public key is the one the LAMPS examples publish, so
+/// key generation from the seed is FIPS 204's.
+#[test]
+fn ml_dsa_65_example_key_matches_the_published_public_key() {
+    let AnySigner::MlDsa65(key) = AnySigner::parse(ML_PRIV.as_bytes()).unwrap() else {
+        panic!("the example key must parse as ML-DSA-65");
+    };
+    let published = pq::parse_ml_public(ML_PUB.as_bytes()).unwrap();
+    assert_eq!(key.verifying_key().encode(), published.encode());
+}
+
+/// Known answer: the one-pass ("external mu") signature is exactly FIPS 204's deterministic
+/// `ML-DSA.Sign(sk, M, ctx = "")` as `ml-dsa` computes it from the message, and it is pinned
+/// by digest so any change to the signature bytes is seen.
+#[test]
+fn ml_dsa_65_external_mu_signature_is_fips_204_deterministic_sign() {
+    let signer = AnySigner::parse(ML_PRIV.as_bytes()).unwrap();
+    let AnySigner::MlDsa65(key) = &signer else {
+        panic!()
+    };
+    for message in [&b""[..], b"x", &Pattern::new(5_000, 1).whole()] {
+        let graph = sign_to_graph(message, &signer).unwrap();
+        let direct = key.sign_deterministic(message, &[]).unwrap().encode();
+        assert_eq!(field(&graph, "value"), direct.to_vec());
+        // And the library's own verifier accepts it.
+        let public = key.verifying_key();
+        let sig = pq::ml_signature(&direct).unwrap();
+        assert!(public.verify_with_context(message, &[], &sig));
+    }
+    let graph = sign_to_graph(b"ikigai", &signer).unwrap();
+    assert_eq!(
+        content_hash_hex(&field(&graph, "value")),
+        "70fecbe82dcfc2f5f53f34ac4ce942a2dbde60260727a5838d98eee1410688e5"
+    );
+}
+
+#[test]
+fn ml_dsa_65_graph_fields_have_their_published_shapes() {
+    let graph = sign_to_graph(b"hello", &AnySigner::parse(ML_PRIV.as_bytes()).unwrap()).unwrap();
+    let fields = parse_sig_graph(&graph).unwrap();
+    assert_eq!(fields.algorithm, ALG_ML_DSA_65);
+    assert_eq!(field(&graph, "signer").len(), ML_DSA_65_PUBLIC_KEY_LEN);
+    assert_eq!(field(&graph, "value").len(), ML_DSA_65_SIGNATURE_LEN);
+
+    let graph = sign_to_graph(
+        b"hello",
+        &AnySigner::parse(hybrid_priv().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let fields = parse_sig_graph(&graph).unwrap();
+    assert_eq!(fields.algorithm, ALG_ED25519_ML_DSA_65);
+    let signer = field(&graph, "signer");
+    assert_eq!(signer.len(), 32 + ML_DSA_65_PUBLIC_KEY_LEN);
+    let value = field(&graph, "value");
+    assert_eq!(value.len(), 64 + ML_DSA_65_SIGNATURE_LEN);
+    // The halves are the two keys' own public keys, Ed25519 first.
+    let ed = parse_ed25519_public(K1_PUB.as_bytes()).unwrap();
+    assert_eq!(&signer[..32], ed.to_bytes());
+    assert_eq!(
+        &signer[32..],
+        pq::parse_ml_public(ML_PUB.as_bytes())
+            .unwrap()
+            .encode()
+            .as_slice()
+    );
+    // Each half verifies M' = HYBRID_LABEL || 0x00 || SHA-512(M), not M.
+    let mut m = HYBRID_LABEL.as_bytes().to_vec();
+    m.push(0);
+    m.extend_from_slice(&Sha512::digest(b"hello"));
+    let ed_sig = Signature::from_slice(&value[..64]).unwrap();
+    assert!(ed.verify_strict(&m, &ed_sig).is_ok());
+    assert!(ed.verify_strict(b"hello", &ed_sig).is_err());
+}
+
+#[test]
+fn ml_dsa_65_and_hybrid_round_trip_and_are_deterministic() {
+    for (private, public) in [
+        (ML_PRIV.to_string(), ML_PUB.to_string()),
+        (hybrid_priv(), hybrid_pub()),
+    ] {
+        let signer = AnySigner::parse(private.as_bytes()).unwrap();
+        let graph = sign_to_graph(b"the message", &signer).unwrap();
+        assert_eq!(graph, sign_to_graph(b"the message", &signer).unwrap());
+        let verdict = verify_pure(b"the message", &graph, &public).unwrap();
+        assert!(verdict.starts_with("valid: signed by "), "{verdict}");
+        assert!(verdict.contains(&format!("(algorithm {})", signer.algorithm())));
+    }
+}
+
+#[test]
+fn ml_dsa_65_and_hybrid_refuse_tampering() {
+    for (private, public) in [
+        (ML_PRIV.to_string(), ML_PUB.to_string()),
+        (hybrid_priv(), hybrid_pub()),
+    ] {
+        let signer = AnySigner::parse(private.as_bytes()).unwrap();
+        let graph = sign_to_graph(b"the message", &signer).unwrap();
+        let fields = parse_sig_graph(&graph).unwrap();
+
+        // Tampered content.
+        let v = verify_pure(b"the messagE", &graph, &public).unwrap();
+        assert!(v.starts_with("invalid: content hash mismatch"), "{v}");
+
+        // Tampered signature: flip one bit in each position class (the Ed25519 half, the
+        // ML-DSA half's start and its end).
+        let value = B64.decode(&fields.value_b64).unwrap();
+        for i in [0, 70, value.len() - 1] {
+            let mut bad = value.clone();
+            bad[i] ^= 0x01;
+            let tampered = graph.replace(&fields.value_b64, &B64.encode(&bad));
+            match verify_pure(b"the message", &tampered, &public) {
+                Ok(v) => assert!(v.starts_with("invalid: signature does not verify"), "{v}"),
+                Err(e) => assert!(e.contains("sig:value"), "{e}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn hybrid_is_valid_only_if_both_halves_verify() {
+    let signer = AnySigner::parse(hybrid_priv().as_bytes()).unwrap();
+    let graph = sign_to_graph(b"m", &signer).unwrap();
+    let fields = parse_sig_graph(&graph).unwrap();
+    let value = B64.decode(&fields.value_b64).unwrap();
+    // A valid ML-DSA half with a signature of another message in the Ed25519 half.
+    let other = B64
+        .decode(
+            parse_sig_graph(&sign_to_graph(b"n", &signer).unwrap())
+                .unwrap()
+                .value_b64,
+        )
+        .unwrap();
+    let mut mixed = other[..64].to_vec();
+    mixed.extend_from_slice(&value[64..]);
+    let v = verify_pure(
+        b"m",
+        &graph.replace(&fields.value_b64, &B64.encode(&mixed)),
+        hybrid_pub(),
+    )
+    .unwrap();
+    assert_eq!(
+        v,
+        "invalid: signature does not verify against the provided public key (the Ed25519 \
+         signature fails)\n"
+    );
+    let mut mixed = value[..64].to_vec();
+    mixed.extend_from_slice(&other[64..]);
+    let v = verify_pure(
+        b"m",
+        &graph.replace(&fields.value_b64, &B64.encode(&mixed)),
+        hybrid_pub(),
+    )
+    .unwrap();
+    assert!(v.ends_with("(the ML-DSA-65 signature fails)\n"), "{v}");
+
+    // A plain Ed25519 graph of the same key over M does not verify as the hybrid's half, and
+    // the hybrid's Ed25519 half does not verify as a plain Ed25519 signature over M.
+    let lifted = render_graph(
+        ALG_ED25519,
+        &B64.encode(&value[..64]),
+        &B64.encode(parse_ed25519_public(K1_PUB.as_bytes()).unwrap().to_bytes()),
+        &tagged_content_hash(b"m"),
+    );
+    let v = verify_pure(b"m", &lifted, K1_PUB).unwrap();
+    assert!(v.starts_with("invalid: signature does not verify"), "{v}");
+}
+
+#[test]
+fn ml_dsa_65_and_hybrid_name_the_wrong_key() {
+    let ml = sign_to_graph(b"m", &AnySigner::parse(ML_PRIV.as_bytes()).unwrap()).unwrap();
+    let hy = sign_to_graph(b"m", &AnySigner::parse(hybrid_priv().as_bytes()).unwrap()).unwrap();
+    let ed = sign_to_graph(b"m", &AnySigner::parse(K1_PRIV.as_bytes()).unwrap()).unwrap();
+
+    let e = verify_pure(b"m", &ml, K1_PUB).unwrap_err();
+    assert_eq!(
+        e,
+        "the public key is an Ed25519 key, but the signature-graph's sig:algorithm is \
+         ML-DSA-65; verify with the signer's ML-DSA-65 public key"
+    );
+    let e = verify_pure(b"m", &hy, ML_PUB).unwrap_err();
+    assert!(
+        e.starts_with("the public key is an ML-DSA-65 key, but"),
+        "{e}"
+    );
+    let e = verify_pure(b"m", &ed, ML_PUB).unwrap_err();
+    assert!(
+        e.starts_with("the public key is an ML-DSA-65 key, but"),
+        "{e}"
+    );
+    let e = verify_pure(b"m", &ed, hybrid_pub()).unwrap_err();
+    assert!(
+        e.starts_with("the public key is an Ed25519 + ML-DSA-65 hybrid key, but"),
+        "{e}"
+    );
+
+    // Another ML-DSA-65 key: the signer pre-check says so.
+    let v = verify_pure(b"m", &ml, other_ml_pub()).unwrap();
+    assert!(v.starts_with("invalid: provided public key ("), "{v}");
+}
+
+#[test]
+fn hybrid_key_file_must_hold_one_key_of_each() {
+    let two_ed = format!("{K1_PRIV}{K1_PRIV}");
+    let e = AnySigner::parse(two_ed.as_bytes()).err().unwrap();
+    assert!(e.contains("holds two Ed25519 keys"), "{e}");
+    let three = format!("{K1_PRIV}{ML_PRIV}{P256_PRIV}");
+    let e = AnySigner::parse(three.as_bytes()).err().unwrap();
+    assert!(e.contains("neither an Ed25519 nor an ML-DSA-65"), "{e}");
+}
+
+/// The algorithm comes from `sig:algorithm`, never from a length: an ML-DSA-65 graph
+/// relabeled `Ed25519` is an Ed25519 graph with a malformed key and value, not a
+/// silently re-dispatched one.
+#[test]
+fn algorithm_is_read_from_the_graph_never_from_a_length() {
+    let ml = sign_to_graph(b"m", &AnySigner::parse(ML_PRIV.as_bytes()).unwrap()).unwrap();
+    let relabeled = ml.replace("\"ML-DSA-65\"", "\"Ed25519\"");
+    assert!(verify_pure(b"m", &relabeled, ML_PUB).is_err());
+    let hy = sign_to_graph(b"m", &AnySigner::parse(hybrid_priv().as_bytes()).unwrap()).unwrap();
+    let relabeled = hy.replace("\"Ed25519+ML-DSA-65\"", "\"ML-DSA-65\"");
+    let e = verify_pure(b"m", &relabeled, ML_PUB).unwrap();
+    assert!(e.starts_with("invalid: provided public key"), "{e}");
+}
+
+/// The body path gives the bytes path's answer for both new algorithms, in one pass, over
+/// every kind of body (a one-shot body included: neither needs a second read).
+#[test]
+fn ml_dsa_65_and_hybrid_body_paths_agree_with_bytes_paths() {
+    for (private, public) in [
+        (ML_PRIV.to_string(), ML_PUB.to_string()),
+        (hybrid_priv(), hybrid_pub()),
+    ] {
+        let signer = AnySigner::parse(private.as_bytes()).unwrap();
+        for message in [&b""[..], b"x", &Pattern::new(5_000, 1).whole()] {
+            let expected = sign_to_graph(message, &signer).unwrap();
+            let once = Body::Once(Chunked(Bytes::copy_from_slice(message), 7).open());
+            let replay = Body::Replay(Arc::new(Chunked(Bytes::copy_from_slice(message), 64)));
+            for body in [Body::from(message.to_vec()), replay, once] {
+                assert_eq!(block_on(sign_body(body, "in", &signer)).unwrap(), expected);
+            }
+            let fields = parse_sig_graph(&expected).unwrap();
+            let body = Body::Once(Chunked(Bytes::copy_from_slice(message), 3).open());
+            let got = block_on(verify_body(body, &fields, public.as_bytes()))
+                .unwrap()
+                .unwrap()
+                .render();
+            assert_eq!(got, verify_pure(message, &expected, &public).unwrap());
+            assert!(got.starts_with("valid:"));
+        }
+    }
+}
+
+/// Upgrade: graphs written by the published 0.7.0 (Ed25519 and ES256, committed in
+/// `tests/vector/v0.7.0/`) verify unchanged.
+#[test]
+fn graphs_written_by_v0_7_0_still_verify() {
+    let message = include_bytes!("../tests/vector/v0.7.0/message.txt");
+    for (graph, key, alg) in [
+        (
+            include_str!("../tests/vector/v0.7.0/ed25519.ttl"),
+            include_str!("../tests/vector/v0.7.0/ed25519.pub.pem"),
+            "Ed25519",
+        ),
+        (
+            include_str!("../tests/vector/v0.7.0/es256.ttl"),
+            include_str!("../tests/vector/v0.7.0/es256.pub.pem"),
+            "ES256",
+        ),
+    ] {
+        let v = verify_pure(message, graph, key).unwrap();
+        assert!(v.starts_with("valid: signed by ") && v.ends_with(&format!("(algorithm {alg})\n")));
+        // And this release still writes them byte for byte.
+        let private = if alg == "Ed25519" { K1_PRIV } else { P256_PRIV };
+        assert_eq!(
+            sign_to_graph(message, &AnySigner::parse(private.as_bytes()).unwrap()).unwrap(),
+            graph
+        );
+    }
+}

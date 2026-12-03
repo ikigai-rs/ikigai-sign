@@ -7,7 +7,7 @@
 <https://ikigai-rs.dev/ns/sign> a owl:Ontology ;
     rdfs:label "ikigai signature vocabulary" ;
     rdfs:comment "Terms for deterministic RDF signature graphs and shared signature metadata. Properties have no domain so other producers can describe subjects that are not signatures." ;
-    owl:versionInfo "0.7.0" .
+    owl:versionInfo "0.7.1" .
 
 sig:Signature a rdfs:Class ;
     rdfs:label "Signature" ;
@@ -15,17 +15,17 @@ sig:Signature a rdfs:Class ;
 
 sig:algorithm a rdf:Property ;
     rdfs:label "Signature algorithm" ;
-    rdfs:comment "The signature algorithm identifier: Ed25519 or ES256, selected from the signing key. A reader dispatches on this value and refuses any other value rather than assuming an algorithm." ;
+    rdfs:comment "The signature algorithm identifier: Ed25519, ES256, ML-DSA-65 (FIPS 204) or Ed25519+ML-DSA-65 (a hybrid valid only if both signatures verify), selected from the signing key. A reader dispatches on this value and refuses any other value rather than assuming an algorithm." ;
     rdfs:range xsd:string .
 
 sig:signer a rdf:Property ;
     rdfs:label "Signer public key" ;
-    rdfs:comment "The base64-encoded public key in the algorithm's own encoding: raw 32 bytes for Ed25519 or SPKI DER for ES256. Its length does not identify the algorithm; read algorithm first. Informational in a signature graph: verification uses the caller-provided public key." ;
+    rdfs:comment "The base64-encoded public key in the algorithm's own encoding: raw 32 bytes for Ed25519, SPKI DER for ES256, the raw 1952-byte FIPS 204 encoding for ML-DSA-65, or for Ed25519+ML-DSA-65 the 32 Ed25519 bytes followed by the 1952 ML-DSA-65 bytes. Its length does not identify the algorithm; read algorithm first. Informational in a signature graph: verification uses the caller-provided public key." ;
     rdfs:range xsd:string .
 
 sig:value a rdf:Property ;
     rdfs:label "Signature value" ;
-    rdfs:comment "The base64-encoded 64-byte signature for either algorithm: Ed25519 R followed by S, or ES256 fixed-width r followed by s, never DER. ES256 s is in the low half of the group order: signing normalizes to low-S and verification refuses high-S. The width does not identify the algorithm." ;
+    rdfs:comment "The base64-encoded signature: 64 bytes for Ed25519 (R followed by S) and ES256 (fixed-width r followed by s, never DER); the 3309-byte FIPS 204 encoding for ML-DSA-65 (deterministic variant, empty context); for Ed25519+ML-DSA-65 the 64-byte Ed25519 signature followed by the 3309-byte ML-DSA-65 signature, both over the label ikigai-sign/Ed25519+ML-DSA-65/SHA-512, a zero byte and the SHA-512 of the message. ES256 s is in the low half of the group order: signing normalizes to low-S and verification refuses high-S. The width does not identify the algorithm." ;
     rdfs:range xsd:string .
 
 sig:contentHash a rdf:Property ;
