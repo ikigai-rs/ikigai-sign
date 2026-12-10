@@ -76,8 +76,8 @@ base64 = "0.22"
 oxrdf = "0.3"
 oxrdfio = "0.2"
 
-# Two getrandom versions reach the wasm lib and each needs its wasm backend chosen, or the
-# `clippy (wasm lib)` gate won't compile. NEITHER is used at runtime — this crate never
+# Multiple getrandom versions reach the wasm lib and each needs its wasm backend chosen, or the
+# `clippy (wasm lib)` gate won't compile. This crate never
 # generates randomness (signing is deterministic); these only satisfy the transitive backends.
 #  - 0.3, via oxrdf/oxrdfio: selected by the `getrandom_backend` cfg in .cargo/config.toml
 #    plus the `wasm_js` feature here.
@@ -85,6 +85,10 @@ oxrdfio = "0.2"
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 getrandom_v02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# oxrdf 0.3.6 → rand 0.10 → getrandom 0.4, which needs wasm_js on wasm32-unknown-unknown.
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 futures = "0.3" # block_on for the async endpoint tests
