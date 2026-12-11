@@ -2,7 +2,7 @@
 name = "ikigai-sign"
 version = "0.7.1"
 edition = "2021"
-rust-version = "1.87"   # measured: oxrdf/oxrdfio/oxttl 0.x require 1.87; clippy + test pass on 1.87
+rust-version = "1.89"   # keccak 0.2.3 requires 1.89; clippy + test pass on 1.89
 license = "MIT OR Apache-2.0"
 description = "Capability-gated Ed25519 / ES256 signing + verification module for ikigai: `urn:sign:sign` (requires `urn:cap:sign`) turns bytes + a kernel-resolved PKCS8 private key into a deterministic RDF signature-graph (a `sig:Signature` in Turtle; the algorithm follows the key); `urn:sign:verify` (open) parses that graph, recomputes the hash, and verifies against a kernel-resolved SPKI public key, dispatching on the graph's `sig:algorithm`. Keys are standard PKCS8/SPKI (PEM or DER) resolved through the kernel — no keygen here."
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -104,7 +104,7 @@ futures = "0.3" # block_on for the async endpoint tests
 ikigai-conformance = "0.16.0"
 # A second, independent base58-btc implementation (`base-x` underneath, not `bs58`): a key
 # encoded here must decode there, and the reverse (src/multikey.rs tests). Pinned to 0.9.2:
-# 0.9.3 adds `base45` 3.2, which needs a newer compiler than this crate's rust-version (1.87)
+# 0.9.3 adds `base45` 3.2, which needs a newer compiler than this crate's rust-version (1.89)
 # and declares none, so the MSRV gate cannot resolve around it. 0.9.2 has the same base58-btc.
 multibase = "=0.9.2"
 # Reads the committed vectors in tests/vector/. Already in the graph under ikigai-core.
