@@ -1,7 +1,8 @@
 //! Design spike for ledger #5028 (docs/design/context-associations.md). Nothing here is shipped
 //! API: it shows that ONE TriG dataset can carry a signed graph and, beside it, a context graph
 //! holding `<ctx> ca:aboutGraph <target>` with the `sig:` triples, the signature taken over the
-//! target graph's RDFC-1.0 canonical form, and that the existing `urn:sign:sign` and
+//! target graph's RDFC-1.0 canonical form (from `ikigai-rdf`, the family's one implementation),
+//! and that the existing `urn:sign:sign` and
 //! `urn:sign:verify` endpoints do the cryptography unchanged. It also runs the decode query on
 //! Oxigraph. The context-association vocabulary is the w3id namespace the spec names; it is used
 //! here as a plain IRI (we implement the spec, we do not copy its text).
@@ -14,12 +15,16 @@ use ikigai_core::{
 };
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
-use oxrdf::dataset::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm};
-use oxrdf::{Dataset, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, QuadRef, Term};
+use oxrdf::{
+    Dataset, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, QuadRef, Term, TermRef,
+};
 use oxrdfio::{RdfFormat, RdfParser, RdfSerializer};
 use std::sync::Arc;
 
 const ABOUT: &str = "https://w3id.org/context-associations#aboutGraph";
+/// The spec's structural predicates (spec.bs at dc629a83, lines 107-114): never content.
+const STRUCTURAL: [&str; 2] = [ABOUT, "https://w3id.org/context-associations#originalName"];
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 const K1_PRIV: &str = "-----BEGIN PRIVATE KEY-----\n\
 MC4CAQAwBQYDK2VwBCIEIEIW/m80W4IrD82k3Mos0l4aeyfOkZMMZXqEYt6jpawc\n\
@@ -28,12 +33,13 @@ const K1_PUB: &str = "-----BEGIN PUBLIC KEY-----\n\
 MCowBQYDK2VwAyEAa9JuLzyLESJBF9LPZZ4RJk13iu5OhgKvLRQ3q0oQ4pE=\n\
 -----END PUBLIC KEY-----\n";
 
-/// The record to sign: one named graph with a blank node and a literal that needs escaping.
+/// The record to sign: one named graph, skolemized (no blank nodes, the profile's rule), with a
+/// literal that needs escaping.
 const RECORD: &str = r#"
 @prefix ex: <urn:example:> .
 <urn:example:record> {
-  _:run ex:worker "worker-1" ; ex:note "two\nlines" .
-  ex:item-5028 ex:result _:run .
+  ex:run-1 ex:worker "worker-1" ; ex:note "two\nlines" .
+  ex:item-5028 ex:result ex:run-1 .
 }
 "#;
 
@@ -79,11 +85,24 @@ fn to_trig(ds: &Dataset) -> String {
     String::from_utf8(w.finish().unwrap()).unwrap()
 }
 
-/// The target graph's RDFC-1.0 canonical N-Quads (as a default graph, so the graph's name is a
-/// locator and not part of what is signed): blank nodes relabeled `c14n0…`, lines sorted.
-fn canonical_bytes(ds: &Dataset, target: NamedNodeRef<'_>) -> Vec<u8> {
+/// The target graph's RDFC-1.0 canonical N-Quads from `ikigai_rdf::canonicalize_dataset`, taken
+/// over its CONTENT triples only (the spec's structural predicates are left out) and as a default
+/// graph, so the graph's name is a locator and not part of what is signed. A target with a blank
+/// node is refused, as ikigai-credential refuses one: everything the profile signs is skolemized.
+fn canonical_bytes(ds: &Dataset, target: NamedNodeRef<'_>) -> Result<Vec<u8>, String> {
     let mut g = Dataset::new();
     for q in ds.quads_for_graph_name(target) {
+        if STRUCTURAL.contains(&q.predicate.as_str()) {
+            continue;
+        }
+        if matches!(q.subject, oxrdf::NamedOrBlankNodeRef::BlankNode(_))
+            || matches!(q.object, TermRef::BlankNode(_))
+        {
+            return Err(format!(
+                "refused: the graph <{}> has a blank node; the profile signs skolemized graphs only",
+                target.as_str()
+            ));
+        }
         g.insert(QuadRef::new(
             q.subject,
             q.predicate,
@@ -91,15 +110,8 @@ fn canonical_bytes(ds: &Dataset, target: NamedNodeRef<'_>) -> Vec<u8> {
             GraphNameRef::DefaultGraph,
         ));
     }
-    g.canonicalize(CanonicalizationAlgorithm::Rdfc10 {
-        hash_algorithm: CanonicalizationHashAlgorithm::Sha256,
-    });
-    let mut lines: Vec<String> = g
-        .iter()
-        .map(|q| format!("{} {} {} .\n", q.subject, q.predicate, q.object))
-        .collect();
-    lines.sort();
-    lines.concat().into_bytes()
+    let (nquads, _) = ikigai_rdf::canonicalize_dataset(&g).map_err(|e| format!("refused: {e}"))?;
+    Ok(nquads.into_bytes())
 }
 
 /// Sign `target` and return the dataset with the context graph added. The context graph is named
@@ -107,7 +119,7 @@ fn canonical_bytes(ds: &Dataset, target: NamedNodeRef<'_>) -> Vec<u8> {
 fn sign_graph(k: &Kernel, trig: &str, target: &str) -> Dataset {
     let mut ds = parse_trig(trig);
     let t = NamedNode::new(target).unwrap();
-    let canon = canonical_bytes(&ds, t.as_ref());
+    let canon = canonical_bytes(&ds, t.as_ref()).expect("a skolemized target");
     let sig = call(
         k,
         "urn:sign:sign",
@@ -134,12 +146,27 @@ fn sign_graph(k: &Kernel, trig: &str, target: &str) -> Dataset {
     ds
 }
 
+/// How many distinct `sig:Signature` nodes a context graph's non-anchor triples hold.
+fn signature_nodes(ds: &Dataset, ctx: NamedNodeRef<'_>) -> usize {
+    let mut nodes: Vec<_> = ds
+        .quads_for_graph_name(ctx)
+        .filter(|q| {
+            q.predicate.as_str() == RDF_TYPE
+                && matches!(q.object, TermRef::NamedNode(n) if n.as_str() == format!("{}Signature", ikigai_sign::SIG_NS))
+        })
+        .map(|q| q.subject.to_string())
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes.len()
+}
+
 /// What a verifier does, in order. `Err` is a refusal, a sentence that names the graph.
 fn verify_dataset(k: &Kernel, trig: &str, key_iri: &str) -> Result<String, String> {
     let ds = parse_trig(trig);
     let about = NamedNodeRef::new(ABOUT).unwrap();
     // 1. Find the context graphs: a named graph C that holds an anchor triple `C ca:aboutGraph T`.
-    let mut contexts = Vec::new();
+    let mut contexts: Vec<(NamedNodeRef<'_>, TermRef<'_>)> = Vec::new();
     for q in ds.iter().filter(|q| q.predicate == about) {
         let GraphNameRef::NamedNode(c) = q.graph_name else {
             return Err(
@@ -152,23 +179,29 @@ fn verify_dataset(k: &Kernel, trig: &str, key_iri: &str) -> Result<String, Strin
         }
         contexts.push((c, q.object));
     }
-    let [(ctx, target)] = contexts.as_slice() else {
+    // 2. Every context names exactly one target.
+    for (c, _) in &contexts {
+        let anchors = contexts.iter().filter(|(d, _)| d == c).count();
+        if anchors != 1 {
+            return Err(format!(
+                "refused: the context graph <{}> has {anchors} anchor triples, not one",
+                c.as_str()
+            ));
+        }
+    }
+    // 3. A SIGNATURE context is one whose non-anchor triples hold exactly one sig:Signature node.
+    //    Other contexts (a source's metadata, say) are left alone, and nothing they say is attested.
+    let signatures: Vec<_> = contexts
+        .iter()
+        .filter(|(c, _)| signature_nodes(&ds, *c) == 1)
+        .collect();
+    let [(ctx, target)] = signatures.as_slice() else {
         return Err(format!(
-            "refused: expected exactly one context graph, found {}",
-            contexts.len()
+            "refused: expected exactly one signature context graph, found {}",
+            signatures.len()
         ));
     };
-    // 2. The context must name exactly one anchor, and the target must be a graph that is there.
-    let anchors = ds
-        .quads_for_graph_name(*ctx)
-        .filter(|q| q.predicate == about)
-        .count();
-    if anchors != 1 {
-        return Err(format!(
-            "refused: the context graph <{}> has {anchors} anchor triples, not one",
-            ctx.as_str()
-        ));
-    }
+    // 4. The target must be an IRI naming a graph that is there.
     let Term::NamedNode(target) = target.into_owned() else {
         return Err(format!(
             "refused: the context graph <{}> is about a target that is not an IRI",
@@ -182,9 +215,10 @@ fn verify_dataset(k: &Kernel, trig: &str, key_iri: &str) -> Result<String, Strin
             target.as_str()
         ));
     }
-    // 3. Canonicalize the target. 4. Hand the context's own triples (the structural anchor
-    //    removed) to the existing verifier, with the canonical bytes as the message.
-    let canon = canonical_bytes(&ds, target.as_ref());
+    // 5. Canonicalize the target's content triples. 6. Hand the context's own triples (the
+    //    structural anchor removed) to the existing verifier, with the canonical bytes as the
+    //    message. It reads the one sig:Signature node and leaves any other triple alone.
+    let canon = canonical_bytes(&ds, target.as_ref())?;
     let sig_nt: String = ds
         .quads_for_graph_name(*ctx)
         .filter(|q| q.predicate != about)
@@ -228,13 +262,88 @@ fn one_dataset_carries_the_graph_and_its_signature() {
 }
 
 #[test]
-fn the_signature_survives_a_reserialization_that_relabels_blank_nodes() {
+fn the_signature_survives_a_reserialization() {
     let k = kernel();
-    let trig = to_trig(&sign_graph(&k, RECORD, "urn:example:record"));
-    // Rename every blank node label in the text: RDFC-1.0 makes the bytes the same.
-    let relabeled = trig.replace("_:", "_:zz");
-    let verdict = verify_dataset(&k, &relabeled, "urn:test:pub").unwrap();
+    let ds = sign_graph(&k, RECORD, "urn:example:record");
+    // Write it again with prefixes: different bytes, same graph, same canonical form. Byte
+    // signing could not do this.
+    let mut w = RdfSerializer::from_format(RdfFormat::TriG)
+        .with_prefix("ex", "urn:example:")
+        .unwrap()
+        .with_prefix("sig", ikigai_sign::SIG_NS)
+        .unwrap()
+        .for_writer(Vec::new());
+    for q in &ds {
+        w.serialize_quad(q).unwrap();
+    }
+    let rewritten = String::from_utf8(w.finish().unwrap()).unwrap();
+    assert_ne!(rewritten, to_trig(&ds));
+    let verdict = verify_dataset(&k, &rewritten, "urn:test:pub").unwrap();
     assert!(verdict.starts_with("valid:"), "{verdict}");
+}
+
+#[test]
+fn a_metadata_context_beside_the_signature_is_left_alone() {
+    let k = kernel();
+    let mut ds = sign_graph(&k, RECORD, "urn:example:record");
+    // ikigai-knowledge's shape: a second context about the same graph, holding source metadata.
+    let meta = NamedNodeRef::new("urn:knowledge:source:name:example").unwrap();
+    let t = NamedNodeRef::new("urn:example:record").unwrap();
+    ds.insert(QuadRef::new(
+        meta,
+        NamedNodeRef::new(ABOUT).unwrap(),
+        t,
+        meta,
+    ));
+    ds.insert(QuadRef::new(
+        meta,
+        NamedNodeRef::new("http://purl.org/dc/terms/source").unwrap(),
+        NamedNodeRef::new("https://example.org/upstream").unwrap(),
+        meta,
+    ));
+    let verdict = verify_dataset(&k, &to_trig(&ds), "urn:test:pub").unwrap();
+    assert!(verdict.starts_with("valid:"), "{verdict}");
+    // Changing the metadata does not change the verdict: none of it is attested.
+    let mut changed = ds.clone();
+    changed.insert(QuadRef::new(
+        meta,
+        NamedNodeRef::new("http://purl.org/dc/terms/title").unwrap(),
+        oxrdf::LiteralRef::new_simple_literal("unsigned"),
+        meta,
+    ));
+    let verdict = verify_dataset(&k, &to_trig(&changed), "urn:test:pub").unwrap();
+    assert!(verdict.starts_with("valid:"), "{verdict}");
+}
+
+#[test]
+fn a_target_with_a_blank_node_is_refused() {
+    let k = kernel();
+    let ds = sign_graph(&k, RECORD, "urn:example:record");
+    let trig = to_trig(&ds).replace("<urn:example:run-1>", "_:run");
+    let err = verify_dataset(&k, &trig, "urn:test:pub").unwrap_err();
+    assert!(
+        err.starts_with("refused:")
+            && err.contains("urn:example:record")
+            && err.contains("blank node"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_structural_triple_in_the_target_is_not_content() {
+    let k = kernel();
+    let mut ds = sign_graph(&k, RECORD, "urn:example:record");
+    // Content triples only (spec.bs lines 125-131): a ca:originalName in the target is not signed.
+    let t = NamedNodeRef::new("urn:example:record").unwrap();
+    ds.insert(QuadRef::new(
+        t,
+        NamedNodeRef::new(STRUCTURAL[1]).unwrap(),
+        NamedNodeRef::new("urn:example:old-name").unwrap(),
+        t,
+    ));
+    let a = canonical_bytes(&ds, t).unwrap();
+    let b = canonical_bytes(&parse_trig(RECORD), t).unwrap();
+    assert_eq!(a, b);
 }
 
 #[test]
@@ -275,6 +384,7 @@ fn a_dataset_with_no_context_or_two_anchors_is_refused() {
     let k = kernel();
     let err = verify_dataset(&k, RECORD, "urn:test:pub").unwrap_err();
     assert!(err.contains("found 0"), "{err}");
+    // A context with two anchors is refused before anything else.
     let ds = sign_graph(&k, RECORD, "urn:example:record");
     let ctx = ds
         .iter()
@@ -293,11 +403,11 @@ fn a_dataset_with_no_context_or_two_anchors_is_refused() {
         c,
     ));
     let err = verify_dataset(&k, &to_trig(&two), "urn:test:pub").unwrap_err();
-    assert!(err.contains("exactly one context graph, found 2"), "{err}");
+    assert!(err.contains("has 2 anchor triples, not one"), "{err}");
 }
 
 #[test]
-fn the_decode_query_runs_on_oxigraph_without_a_union_graph() {
+fn the_one_hop_decode_query_runs_on_oxigraph() {
     let k = kernel();
     let trig = to_trig(&sign_graph(&k, RECORD, "urn:example:record"));
     let store = Store::new().unwrap();
@@ -329,7 +439,8 @@ fn the_decode_query_runs_on_oxigraph_without_a_union_graph() {
     let jena = "PREFIX ca: <https://w3id.org/context-associations#> \
         SELECT * WHERE { GRAPH <urn:x-arq:UnionGraph> { ?c ca:aboutGraph ?t } }";
     assert_eq!(rows(jena, true), 0, "Oxigraph has no urn:x-arq:UnionGraph");
-    // The same question with every pattern inside GRAPH works on any store, union or not.
+    // One hop with every pattern inside GRAPH works on any store, union or not. The spec's
+    // `ca:aboutGraph*` closure crosses graphs and needs a union default graph here too.
     let portable = "PREFIX ca: <https://w3id.org/context-associations#> \
         SELECT ?ctx ?p ?o WHERE { GRAPH ?ctx { ?ctx ca:aboutGraph <urn:example:record> . ?ctx ?p ?o } \
         FILTER (!sameTerm(?p, ca:aboutGraph)) }";

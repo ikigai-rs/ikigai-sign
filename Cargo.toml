@@ -111,7 +111,8 @@ multibase = "=0.9.2"
 serde_json = "1"
 
 # Design spike for ledger #5028 (docs/design/context-associations.md), test only, never shipped.
-# `rdfc-10` adds RDFC-1.0 blank node labeling to the oxrdf already used above, and Oxigraph is
-# the engine the spike runs the decode query on. No default features: no RocksDB, no C build.
+# `ikigai-rdf` is the family's RDFC-1.0 (`canonicalize_dataset`, W3C rdfc10 vectors), the one
+# ikigai-credential uses; Oxigraph is the engine the spike runs the decode query on. No default
+# features: no RocksDB, no C build.
+ikigai-rdf = { version = "0.7.0", default-features = false }
 oxigraph = { version = "0.5", default-features = false }
-oxrdf = { version = "0.3", features = ["rdfc-10"] }

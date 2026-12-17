@@ -1,6 +1,6 @@
 # One signed dataset: RDF Context Associations beside byte signatures
 
-Design spike, ledger #5028 (from the evaluation in #5025). Status: **proposal, nothing shipped.**
+Design spike, ledger #5028 (from the evaluation in ledger #5025). Status: **proposal, nothing shipped.**
 Written 2026-12-16. It answers five questions and ends with the decisions that are Brian's. The
 only code is a test, `tests/context_association_spike.rs`, which proves the core of the design;
 nothing here is published or posted upstream.
@@ -9,16 +9,21 @@ nothing here is published or posted upstream.
 
 - **Yes, one TriG dataset can carry both.** A named graph holds the signed record. A second named
   graph, the context graph, holds `<ctx> ca:aboutGraph <target>` and the `sig:` triples. The
-  signature is taken over the target graph's RDFC-1.0 canonical N-Quads. The prototype signs and
-  verifies that way through the **unchanged** `urn:sign:sign` and `urn:sign:verify`. Graph
-  signing is "byte signing over canonical bytes, plus a container that says which graph".
+  signature is taken over the RDFC-1.0 canonical N-Quads of the target graph's content triples,
+  from `ikigai-rdf`'s `canonicalize_dataset`, the family's one implementation. The prototype
+  signs and verifies that way through the **unchanged** `urn:sign:sign` and `urn:sign:verify`.
+  Graph signing is "byte signing over canonical bytes, plus a container that says which graph".
+  It is **not** a Data Integrity proof and does not interoperate with `eddsa-rdfc-2022`
+  verifiers; that route exists through `ikigai-credential` (Q2).
 - **Add it as a second mode; do not replace byte signing.** Byte signing is the only mode a
   stranger can check with `sha256sum` and `openssl`. Existing receipts keep verifying because
   their code path does not change.
-- **Skolem names need no new rule in this crate.** The signature node is already a skolem IRI
-  (`urn:sign:sha256:<hex>`), and the profile names the context graph by that same IRI. The
-  decode query runs on Oxigraph, but not as the spec writes it (see Q3).
-- **Second consumers:** `ikigai-knowledge` gains the most and cheaply. `ikigai-log` should keep
+- **Skolem everywhere.** The signature node is already a skolem IRI (`urn:sign:sha256:<hex>`),
+  and the profile names the context graph by that same IRI. The signed graph may hold no blank
+  nodes at all, as in `ikigai-credential`. A one-hop decode query runs on Oxigraph; the spec's
+  own form, and its `ca:aboutGraph*` closure, need a union default graph (see Q3).
+- **Second consumers:** `ikigai-knowledge` gains the most and cheaply: a metadata context
+  beside a signature context verifies (tested). `ikigai-log` should keep
   its seals as they are, for a reason that is the log's own design.
 - **Spec drift is real and verified:** `ca.ttl` 0.1.0 defines none of the spec's structural
   terms. Pin the spec by commit, and pin the IRIs we use in our own tests.
@@ -29,11 +34,14 @@ Read on 2026-12-16. Pins are what I saw, not what is guaranteed to stay.
 
 | Source | What I used | Pin |
 |---|---|---|
-| Context Associations spec, `spec.bs` in `KNowledgeOnWebScale/rdf-context-associations` | Terms, the exactly-one-anchor rule, blank-node recommendation, skolem encoding, decode and querying queries | `main` at `dc629a83ebd034ce4ddbd840ea5fda0b15346b1d`, committed 2026-05-22T09:01:21Z, the merge of PR #7 titled "V2". The file has no version or date field of its own; "v2" is that PR's name. Spec status `LD`, editor's draft `https://w3id.org/context-associations`. |
+| Context Associations spec, `spec.bs` in `KNowledgeOnWebScale/rdf-context-associations` | Terms, the exactly-one-anchor rule, blank-node recommendation, skolem encoding, decode and querying queries | `main` at `dc629a83ebd034ce4ddbd840ea5fda0b15346b1d`, committed 2026-05-22T09:01:21Z, the merge of KNowledgeOnWebScale/rdf-context-associations#7 titled "V2". The file has no version or date field of its own; "v2" is that pull request's name. Spec status `LD`, editor's draft `https://w3id.org/context-associations`. |
 | Vocabulary file `ca.ttl` | What the published vocabulary defines | `https://w3id.org/context-associations` content-negotiates to `rdf-context-associations-vocabulary` `ca.ttl`, `owl:versionInfo "0.1.0"`, `dcterms:modified "2025-03-03"`. Repository head `fada5d2c5f1d9e7c2034fec88c6235d88325d0ce`, 2025-05-27. |
 | Trust Envelope spec, `spec.bs` in `KNowledgeOnWebScale/TrustEnvelope` | Its statement about signing | Head `c3d0074c05b5f343cb71c743721c95fd3186ef18`, 2026-12-16. License CC-BY-SA-4.0 (GitHub license field; `LICENSE.TXT` present). I did not verify the "version 0.1" in the item. |
 | `ikigai-sign` `README.md`, `src/lib.rs`, `src/vocabulary.ttl`, `tests/audit_857.rs` | Byte-signing behavior, the verifier's one-node rules | This branch, from `main` at `2fadb58` |
-| `ikigai-log`, `ikigai-knowledge`, `ikigai-credential` READMEs | Second consumers, RDFC use | Public `main` as read through the GitHub API on 2026-12-16. I read READMEs only, not their code. |
+| `ikigai-rdf` 0.7.0 (crates.io), `src/rdfc.rs` | `canonicalize_dataset`: canonical N-Quads, 10,000-quad and 64-blank-node caps, refuses triple terms, tested against the W3C rdfc10 vectors | The published 0.7.0 crate source |
+| `ikigai-credential`, `crates/ikigai-credential/src/lib.rs` | `hash_data` (lines 114-120): SHA-256 of the canonical proof configuration, then SHA-256 of the canonical document; `issue` (lines 144-148) refuses a document with a blank node | `main` at `ca2fb4415f9d5970ec8ea1116b061811648b405f`, read 2026-12-16 |
+| W3C Data Integrity EdDSA Cryptosuites (vc-di-eddsa), section 3.2.4, hashing for `eddsa-rdfc-2022` | What that suite signs | Cited from the review of this pull request and matched against `ikigai-credential`'s `hash_data`; I did not re-read the W3C text for this revision |
+| `ikigai-log`, `ikigai-knowledge` READMEs | Second consumers | Public `main` as read through the GitHub API on 2026-12-16. I read READMEs only, not their code. |
 
 **Licensing.** The Context Associations repository has no `LICENSE` file and GitHub reports no
 license (checked: HTTP 404 on `LICENSE`, empty license field). So we may implement the idea and
@@ -56,8 +64,8 @@ is a fair reading of an open suggestion, not a commitment. Its `sign:target` pla
 ```trig
 # Written for this note. ex: terms are illustrative.
 <urn:example:record> {
-  _:run <urn:example:worker> "worker-1" .
-  <urn:example:item-5028> <urn:example:result> _:run .
+  <urn:example:run-1> <urn:example:worker> "worker-1" .
+  <urn:example:item-5028> <urn:example:result> <urn:example:run-1> .
 }
 <urn:sign:sha256:dfea…> {
   <urn:sign:sha256:dfea…> <https://w3id.org/context-associations#aboutGraph> <urn:example:record> ;
@@ -73,9 +81,20 @@ the graph's own name holds by construction.
 
 ### What is signed
 
-The target graph's triples, as a default graph, canonicalized with RDFC-1.0 (SHA-256), written as
-N-Quads lines and sorted by code point. Those bytes go to the existing signer as `in`. The
-signature graph is exactly today's: same five triples, same algorithms, same verifier.
+The target graph's **content triples**, as a default graph, canonicalized with RDFC-1.0 (SHA-256)
+by `ikigai_rdf::canonicalize_dataset`, which returns canonical N-Quads. Content triples are the
+spec's `CT(G)`: every triple whose predicate is not one of its structural predicates
+(`ca:aboutGraph`, `ca:originalName`; spec.bs lines 107-114 and 125-131). So signing a graph never
+signs a graph name, even when the target is itself a context graph. Chained contexts (a signature
+over a context graph) are nonetheless out of this profile until D1. Those bytes go to the
+existing signer as `in`. The signature graph is exactly today's: same five triples, same
+algorithms, same verifier.
+
+The target may hold **no blank nodes** (decision 10). `ikigai-credential` refuses a document with
+a blank node because everything it emits is skolemized (`issue`, `src/lib.rs` lines 144-148), and
+ikigai emits no blank nodes anywhere; the profile adopts the same rule. With no blank nodes,
+RDFC-1.0 reduces to canonical N-Quads escaping and sorting, and the blank-node "dataset
+poisoning" cost cannot arise. `ikigai-rdf` still bounds input at 10,000 quads.
 
 The target's **name is not signed** (decision 2). A graph name is a locator that moves when a
 dataset is merged or renamed, which is what `ca:originalName` exists for. What is attested is
@@ -86,72 +105,105 @@ the content. The verdict should say which graph it verified, by name, so a reade
 1. Parse the TriG. A parse failure is a refusal that names the problem.
 2. Find every named graph `C` that holds a triple `C ca:aboutGraph T` (subject equal to the
    graph's own name). An anchor in the default graph, or whose subject is not the graph's own
-   name, is refused.
-3. Require **exactly one** such context graph for this check, and exactly one anchor triple in
-   it. (More than one signer over the same target is real; the profile verifies one context at a
-   time, chosen by the caller, and decision 7 covers the rest.) Zero or several is refused with
-   the count.
+   name, is refused. A context graph with more than one anchor triple is refused, naming it.
+3. Among those, keep the **signature contexts**: a context whose non-anchor triples hold
+   exactly one `sig:Signature` node. Every other context about any graph, such as a source's
+   metadata from `ikigai-knowledge`, is ignored. Require **exactly one** signature context
+   (decision 7 covers a caller choosing among several); zero or several is refused with the
+   count.
 4. Require that `T` is an IRI and that **`T` is a graph in this dataset with at least one
    triple.** Otherwise refuse: `refused: the context graph <C> is about <T>, which is not a
    graph in this dataset`. This is what stops a dataset whose context names an absent graph from
    verifying anything, including an empty graph that would hash trivially.
-5. Canonicalize `T`: RDFC-1.0, SHA-256, sorted N-Quads lines.
+5. Take `T`'s content triples. Refuse if one holds a blank node, naming `T`. Canonicalize them
+   with `ikigai_rdf::canonicalize_dataset`; its own refusals (size caps, triple terms) are
+   reported as refusals that name `T`.
 6. Remove the structural `ca:aboutGraph` triple from `C`. Hand what is left, plus the canonical
    bytes as `in`, plus the **caller's** key, to the existing verification. Everything it already
    refuses (two `sig:Signature` nodes, a repeated field, high-S, wrong key algorithm) it still
    refuses.
 7. Report `valid:` or `invalid:` first, as now, with the graph's name in the sentence.
 
-The key still never comes from the dataset.
+The key still never comes from the dataset. **Nothing in a context graph is attested** except
+the signature fields themselves: not the anchor (so the graph's name, decision 2), not any other
+triple in the signature context, and nothing in any other context. A verdict says the content of
+`T` was signed by the key; a reader who wants metadata attested signs it as a graph of its own.
 
 ### What the prototype showed
 
-`tests/context_association_spike.rs`, all passing under `cargo test`:
+`tests/context_association_spike.rs`, nine tests, all passing under `cargo test`:
 
 | Test | Shows |
 |---|---|
 | `one_dataset_carries_the_graph_and_its_signature` | Sign, serialize to TriG, parse, verify: `valid:`. Every graph name is an IRI. |
-| `the_signature_survives_a_reserialization_that_relabels_blank_nodes` | Renaming every blank node label in the text still verifies: RDFC-1.0 does its job, and byte signing could not do this. |
+| `the_signature_survives_a_reserialization` | The same dataset written again with prefixes (different bytes) still verifies. Byte signing could not do this. |
+| `a_metadata_context_beside_the_signature_is_left_alone` | A second, knowledge-style context about the same graph does not cause a refusal, and adding a triple to it leaves the verdict `valid:`: it is not attested. |
+| `a_target_with_a_blank_node_is_refused` | Step 5's blank-node refusal, naming the graph. |
+| `a_structural_triple_in_the_target_is_not_content` | A `ca:originalName` triple in the target does not change the canonical bytes. |
 | `a_changed_triple_in_the_target_is_invalid` | `worker-1` to `worker-2` gives `invalid:` with `content hash mismatch`. |
 | `a_context_naming_a_graph_that_is_not_there_is_refused` | The absent-target refusal in step 4, naming the graph. |
-| `a_dataset_with_no_context_or_two_anchors_is_refused` | Zero and several anchors refused. |
-| `the_decode_query_runs_on_oxigraph_without_a_union_graph` | Q3 below. |
+| `a_dataset_with_no_context_or_two_anchors_is_refused` | No signature context, and a context with two anchors, refused. |
+| `the_one_hop_decode_query_runs_on_oxigraph` | Q3 below. |
+
+Canonicalization is `ikigai-rdf` 0.7.0 (`default-features = false`), a dev-dependency here; the
+direct `oxrdf` `rdfc-10` dev-dependency of the first draft is gone.
 
 ### What the prototype does **not** show
 
-- It is not pinned to the W3C RDFC-1.0 test vectors. `oxrdf`'s `Display` for N-Quads may escape
-  some characters differently from the canonical N-Quads form RDFC specifies; the test fixture
-  has a newline in a literal, which passes, but that is one case. A build item (B2) is a
-  canonical N-Quads writer checked against the published `rdf-canon` tests.
-- RDFC-1.0 is worst-case exponential in blank nodes ("dataset poisoning"). `urn:sign:verify` is
-  open, so a graph-mode verifier needs a blank-node cap (B3) before it is exposed.
-- `oxrdf` documents that its RDFC-1.0 does not cover RDF 1.2 triple terms. The profile refuses
-  them (B2).
-- I did not build for wasm32 with `rdfc-10`; it is a dev-dependency here. B1 checks it.
+- The canonical form is `ikigai-rdf`'s, tested there against the W3C rdfc10 vectors. This
+  spike adds no vector tests of its own, and needs none: it does not reimplement anything.
+- `ikigai-rdf` as a **normal** dependency was checked by hand on 2026-12-16 (temporarily added
+  to `[dependencies]`, then reverted): `cargo check --lib --target wasm32-unknown-unknown` and
+  `cargo +1.89 check --lib` both pass with this crate's existing getrandom pins. CI has not
+  run that configuration; B1 makes it a gate.
+- Several signature contexts over one target (decision 7) are refused, not chosen among.
+- The refusals are test wording, not shipped wording (B5).
 
 ## Q2. Coexistence
 
 **Keep both.** Byte mode stays the default and the interoperable one: its README procedure
 checks a receipt with `shasum` and `openssl` and no RDF at all. Graph mode is for records that
 are graphs and will be merged, re-serialized and queried, where bytes are the wrong thing to
-sign (the prototype's relabeling test is the whole argument). Replacing byte mode would remove
+sign (the prototype's reserialization test is the whole argument). Replacing byte mode would remove
 the only ordinary-tools check, and it would break the receipts people already hold.
 
 Properties of the second mode that keep it cheap and safe:
 
-- **One cryptographic path.** Graph mode calls the same signer and verifier on canonical bytes.
-  No new algorithm, no change to Ed25519, ES256 or ML-DSA behavior.
+- **One cryptographic path.** Graph mode calls the same signer and verifier on canonical bytes,
+  and the same canonicalization as `ikigai-credential`. No new algorithm, no change to Ed25519,
+  ES256 or ML-DSA behavior.
 - **The mode is visible in the data.** A dataset has an anchor; a byte receipt does not. I
-  recommend also a `sig:canonicalization "RDFC-1.0 SHA-256"` literal on the signature node
-  (B4), so a reader of the signature alone knows what its bytes were. **Unchecked:** whether the
-  current verifier accepts an unknown `sig:` predicate on the node. README says other triples
-  are left alone and only a second node, a stray field on another subject, or a repeated field is
-  refused; B4 must test the new predicate against it rather than assume.
-- **No confusion between modes.** Canonical N-Quads text signed as bytes and the same graph
-  signed in graph mode produce the same signature, because the bytes are the same. They attest
-  the same statements, so this is not an attack, and it lets a byte receipt over a canonical
-  file be re-presented as a graph one. I recommend no domain-separation prefix for that reason
-  and because `eddsa-rdfc-2022` also signs canonical bytes. This is decision 3.
+  recommend also a `sig:canonicalization "RDFC-1.0"` literal on the signature node (B3), so a
+  reader of the signature alone knows what its bytes were. **An old verifier accepts it and
+  ignores it:** `parse_sig_graph` skips every predicate that is not `rdf:type` or a signature
+  field (`src/lib.rs` lines 891-893), and README line 125 says other triples are left alone.
+  So the literal is informative, never checked by an old release; a new verifier checks it.
+- **Graph mode is not a Data Integrity proof.** `eddsa-rdfc-2022` does not sign canonical
+  bytes: it signs SHA-256 of the canonical proof configuration followed by SHA-256 of the
+  canonical document (vc-di-eddsa section 3.2.4; `ikigai-credential`'s `hash_data`, `src/lib.rs`
+  lines 114-120). A graph-mode signature therefore does not verify under that suite, and an
+  `eddsa-rdfc-2022` proof does not verify here. The draft of this note claimed otherwise; that
+  was wrong.
+- **Byte and graph receipts over the same bytes coincide.** Canonical N-Quads signed as a byte
+  receipt and the same graph signed in graph mode give the same signature, because the bytes are
+  the same. Both attest the same statements, so this is not an attack, and it is useful: with
+  `urn:sign:canonical` (B4) showing the canonical bytes, a graph receipt is checked by the
+  README's `shasum` and `openssl` procedure like any byte receipt. That, not interoperability,
+  is why I recommend no domain-separation label (decision 3).
+
+**Three ways to sign a graph, and a recommendation.**
+
+| Option | Gains | Costs |
+|---|---|---|
+| A. `sig:` graph mode in this crate (this note) | One vocabulary and one verifier for both modes; checkable with ordinary tools from the canonical bytes; fits Context Associations directly | Only ikigai verifies it |
+| B. A Data Integrity proof, `eddsa-rdfc-2022`, issued through `ikigai-credential` (which already signs through `ikigai-sign`), placed in the context graph | Any Data Integrity verifier checks it | A proof configuration (`created`, `verificationMethod`, `proofPurpose`) that ikigai's kernel-resolved keys do not have today; Ed25519 only; the proof graph's shape is Data Integrity's, so Context Associations is a wrapper around it rather than the container |
+| C. Both | Each where it fits | Two formats for one claim |
+
+Recommended: **A now, B on demand** (decision 11). A is small, keeps this crate's single
+verifier, and needs no key-identity design. B already exists for credentials; when a consumer
+outside ikigai needs to verify a signed graph, issue a Data Integrity proof through
+`ikigai-credential` and carry it in a context graph, rather than teaching this crate a second
+proof format (deferral D8).
 
 ## Q3. Skolem names and the decode query
 
@@ -165,8 +217,9 @@ content that moves between stores wants a name a verifier and a human can quote.
   signature per (message, key).
 - The target keeps whatever IRI its producer gave it. A producer with only a blank-node graph
   mints a skolem IRI first (`urn:…`) and the dataset carries that.
-- Blank nodes **inside** the target graph are fine and are what RDFC-1.0 handles. The profile is
-  about graph names.
+- Blank nodes **inside** the target graph are refused too (decision 10), as `ikigai-credential`
+  refuses them. A producer skolemizes before it signs. This also removes the RDFC-1.0
+  blank-node poisoning cost from the open verifier.
 - The profile does not emit `ca:originalName`, because it never relabels a name (decision 4).
   A reader that receives a dataset that does carry it, from another producer, should refuse to
   verify rather than guess, until a build item says otherwise.
@@ -181,7 +234,11 @@ content that moves between stores wants a name a verifier and a human can quote.
 
 So the profile's decode query is written with all patterns inside `GRAPH ?ctx`, for "everything
 said about this graph", and a plain `GRAPH <T> { ?s ?p ?o }` for the graph itself. That is
-portable between Oxigraph and Jena and needs no union graph. I did not run Jena. I also did not
+**one hop only**: it finds the contexts directly about `T`. The spec's closure
+(`ca:aboutGraph*`, spec.bs lines 206-219) follows anchors across graphs, so on Oxigraph it too
+needs the union default graph (`set_default_graph_as_union`), as Jena needs
+`urn:x-arq:UnionGraph`. The profile has no chains (D1), so one hop is all it needs. I did not run
+Jena. I also did not
 run the spec's own decode CONSTRUCT queries (they are written for a dataset with `ca:originalName`,
 which this profile does not emit).
 
@@ -191,8 +248,12 @@ which this profile does not emit).
 Turtle file about `urn:knowledge:source:name:{name}` with `dcterms:` terms, and the README says
 its terms "are not settled yet" and that it allows no blank nodes, which already fits the skolem
 profile. The ledger's graphs are named `urn:iki:ledger:graph:{name}`. A context graph per ingested
-graph would hold the source, its authority, its lift, and, once signed, a signature. One decode
-then answers "this graph and everything said about it". Gains: a citation can name the signer of
+graph would hold the source, its authority, its lift; a signature lives in its own context
+beside it. One decode then answers "this graph and everything said about it", and the verifier
+picks out the signature context and ignores the metadata one (test
+`a_metadata_context_beside_the_signature_is_left_alone`). The metadata is not attested by that
+signature; if a source's metadata must be signed, it is a graph of its own with its own
+signature context. Gains: a citation can name the signer of
 the graph it cites, and the disagreement display can say who vouches for each side. Untested:
 how knowledge reads graphs under its narrow `urn:cap:store:read:graph:<iri>` grants. A context
 graph is another graph and needs its own grant, which is the right behavior but must be designed.
@@ -249,44 +310,44 @@ self-consistent.
 
 | # | Item | Notes |
 |---|---|---|
-| B1 | Promote `oxrdf` `rdfc-10` from dev-dependency to dependency; build `wasm32-unknown-unknown` and check MSRV 1.89 | `rdfc-10` adds `sha2` and `hex`. Not checked on wasm here. |
-| B2 | A canonical N-Quads writer, tested against the W3C `rdf-canon` vectors; refuse RDF 1.2 triple terms | The prototype uses `oxrdf` `Display`; not shown to equal the RDFC form for all inputs |
-| B3 | A blank-node cap on the verifier, with a refusal that names the cap | RDFC-1.0 is worst-case exponential; the endpoint is open |
-| B4 | `sig:canonicalization` on the signature node, tested against the existing one-node rules | Update `src/vocabulary.ttl` and its conformance test |
-| B5 | `urn:sign:sign-graph`, `urn:sign:verify-graph`, `urn:sign:canonical` | Verifier steps 1 to 7 above; refusals in words that name the graph |
-| B6 | An `ACCESSIBILITY.md` update for the new refusals and verdict wording | Required by that file before any such change |
-| B7 | README section: when to use which mode, and what a graph receipt does not prove | Same "does not prove" list as byte mode, plus: the graph name is not signed |
-| B8 | A dataset-level test: a context from another producer carrying `ca:originalName` is refused | Per the profile |
+| B1 | Use `ikigai-rdf` (`canonicalize_dataset`) as a dependency, `default-features = false`; check wasm32 and MSRV in CI | Checked by hand for this spike (see "does not show"); its caps and triple-term refusal are the verifier's bounds. Map its errors to refusals that name the graph |
+| B2 | The profile's input rules: no blank node in the target, content triples only, exactly one signature context | As in the prototype |
+| B3 | `sig:canonicalization "RDFC-1.0"` on the signature node; a test that the current verifier accepts and ignores it and the new one checks it | Update `src/vocabulary.ttl` and its conformance test. Old releases ignore it (`src/lib.rs` 891-893) |
+| B4 | `urn:sign:sign-graph`, `urn:sign:verify-graph`, `urn:sign:canonical` | Verifier steps 1 to 7 above |
+| B5 | An `ACCESSIBILITY.md` update for the new refusals and verdict wording | Required by that file before any such change |
+| B6 | README section: when to use which mode, and what a graph receipt does not prove | Same "does not prove" list as byte mode, plus: the graph name and every context triple are not signed |
+| B7 | A dataset-level test: a context from another producer carrying `ca:originalName` is refused | Per the profile |
 
 ## Deferrals
 
 | # | Deferred | Trigger | Check by |
 |---|---|---|---|
-| D1 | Several signers over one target in one dataset (the spec allows chaining) | A second signer actually needs it, for example co-signed records | 2027-06-16 |
+| D1 | Several signers over one target in one dataset, and chained contexts (a signature over a context graph) | A second signer actually needs it, for example co-signed records | 2027-06-16 |
 | D2 | Following the spec's own encode and decode queries, with `ca:originalName` | A consumer hands us a dataset from another producer | 2027-06-16 |
 | D3 | A context graph for `ikigai-log` segments | Knowledge's use is working and someone asks for seal-with-segment in one query | 2027-06-16 |
 | D4 | Signing the graph's name as well as its content | A case where a renamed graph misleads a reader | 2027-06-16 |
 | D5 | Re-check the spec and `ca.ttl` against the pin | The date | 2027-03-16 |
 | D6 | Trust Envelope mapping (`sign:target` to `ca:aboutGraph`) | The group defines signing, or Brian asks | 2027-03-16 |
-| D7 | Streaming a large graph through canonicalization | A graph too large to hold in memory | none: no evidence yet |
+| D7 | Streaming a large graph through canonicalization | A graph over `ikigai-rdf`'s 10,000-quad cap that must be signed | none: no evidence yet |
+| D8 | Graph signatures as Data Integrity proofs through `ikigai-credential` (option B) | A verifier outside ikigai must check a signed graph | 2027-06-16 |
 
 ## Upgrade from older versions
 
 - **Existing receipts verify unchanged.** Graph mode adds endpoints and does not touch
   `urn:sign:verify`. This branch's change to the crate is dev-dependencies and a test; the full
-  suite (77 unit, 13 conformance and the rest) passes with it. Receipts signed before 0.2.0 (untagged digest) and
+  suite passes with it. Receipts signed before 0.2.0 (untagged digest) and
   before 0.2.1 (bare `urn:sign:<hex>` node name) keep verifying as README says.
 - **Nothing to migrate.** A byte receipt is never rewritten into a graph one: the key signed
   those bytes, and a new signature would need the signing key.
 - **Older verifier, newer dataset.** A verifier from before graph mode, given a TriG dataset as
-  its `sig`, should refuse because TriG is not Turtle. This was not run; B5 adds the test (an
+  its `sig`, should refuse because TriG is not Turtle. This was not run; B4 adds the test (an
   old release's refusal can be checked by feeding it the dataset).
 - **Older consumer, newer signature graph.** The signature graph inside a context is the same
-  five triples. If B4 adds `sig:canonicalization`, an old verifier may or may not accept the
-  extra triple (see Q2). That is why B4 comes with a test, and why it ships in a minor version
-  with a README line, not silently.
-- **Versions.** Graph mode is additive: a minor release (0.8.0 if the next one is a feature
-  release), with the vocabulary version bumped to match.
+  five triples. If B3 adds `sig:canonicalization`, an old verifier accepts it and ignores it:
+  it skips every predicate that is not a signature field (`src/lib.rs` lines 891-893; README
+  line 125). B3's test pins that, and the README says it.
+- **Versions.** Graph mode is additive, and additive work under 0.x is a patch by our rule: a
+  0.7.x release, with the vocabulary version bumped to match.
 
 ## Decisions for Brian
 
@@ -295,20 +356,28 @@ self-consistent.
    graph it checked). Alternative: canonicalize with the name as a quad, which makes a renamed
    graph fail.
 3. **Same signature over the same bytes in both modes, no domain-separation label?**
-   Recommended: yes, for interop with RDFC-based suites. Alternative: a label like the
-   hybrid's, which keeps modes distinct but breaks that.
+   Recommended: yes, so a graph receipt is checkable as a byte receipt over the canonical
+   N-Quads with `shasum` and `openssl`. It is **not** interoperable with `eddsa-rdfc-2022` either
+   way (Q2). Alternative: a label like the hybrid's, which keeps modes distinct and loses the
+   ordinary-tools check.
 4. **Never emit `ca:originalName`, and refuse datasets that carry it, until D2?** Recommended:
    yes. This is a profile that departs from the spec's encoding, so the note should say it is a
    profile and not full Context Associations conformance. Alternative: implement the spec's
    encode and decode now.
 5. **Context graph named by the signature node.** Recommended: yes. Alternative: a separate
    `urn:sign:ctx:…` name.
-6. **Canonicalization source:** build on `oxrdf`'s `rdfc-10` (what I prototyped) or reuse what
-   `ikigai-credential` already uses (its README says RDFC-1.0 comes from `ikigai-rdf`; I did not
-   read its code). One implementation across the family is better if its API fits. Your call,
-   or mine after reading it.
-7. **Several contexts over one target:** refuse, or let the caller pick one by `context=`?
-   Recommended: let the caller pick, and say which in the verdict.
+6. **Canonicalization source: settled, `ikigai-rdf`.** The family's one RDFC-1.0, already used
+   by `ikigai-credential`; the prototype calls it. Recorded here, not open.
+7. **Several signature contexts over one target:** refuse, or let the caller pick one by
+   `context=`? Recommended: let the caller pick, and say which in the verdict. (Non-signature
+   contexts are always ignored, step 3.)
 8. **Upstream:** nothing is posted. Whether to tell the group about the `ca.ttl` gap, once
    there is something to show, is yours.
 9. **Knowledge first, log later:** agree?
+10. **No blank nodes in a signed graph,** as in `ikigai-credential`? Recommended: yes; a
+    producer skolemizes first. Alternative: allow them within `ikigai-rdf`'s caps, which keeps
+    the open verifier exposed to canonicalization cost.
+11. **Data Integrity:** `sig:` graph mode now and `eddsa-rdfc-2022` proofs through
+    `ikigai-credential` only when an outside verifier needs one (D8)? Recommended: yes.
+    Alternative: build graph mode as Data Integrity from the start, which first needs a
+    verification-method design for kernel-resolved keys.

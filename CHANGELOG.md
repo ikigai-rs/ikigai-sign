@@ -6,7 +6,7 @@
 
 - Design note `docs/design/context-associations.md` and a test-only prototype
   (`tests/context_association_spike.rs`) for signing a graph inside one TriG dataset with RDF
-  Context Associations. No change to the library or its endpoints (ledger #5028).
+  Context Associations, canonicalizing through `ikigai-rdf`. No change to the library or its endpoints (ledger #5028).
 
 ### Changed
 
