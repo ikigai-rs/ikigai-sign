@@ -134,6 +134,83 @@ own graph), a `sig:` field on any other subject, and a field with two different
 values. Other triples, such as a title for the signed document, are left alone. The
 node's *name* is still never read, so a graph verifies whatever its node is called.
 
+### A typed verdict
+
+Compare on the verdict, not on its text. `ikigai_sign::verify` is the same verification as
+a pure function (no kernel), answering a `Verdict`:
+
+```rust,ignore
+let verdict = ikigai_sign::verify(message, signature_graph, public_key_pem)?;
+if verdict.is_valid() { /* … */ }
+verdict.outcome();   // Outcome::Valid or Outcome::Invalid
+verdict.reason();    // Reason::Verified, ContentHashMismatch, UnsupportedContentHash,
+                     // UnsupportedAlgorithm, SignerMismatch, HighS or DoesNotVerify
+verdict.algorithm(); // the graph's sig:algorithm
+verdict.render();    // the text/plain answer, byte for byte
+```
+
+An `Err` (`VerifyError`) is a graph or key too malformed to verify with, as on the endpoint.
+On the endpoint, `format=json` answers the same verdict as one `application/json` object;
+without it, or with `format=text`, the answer is the text line it always was (every case is
+pinned in `tests/vector/verdicts/text.txt`, written from the code before this change):
+
+```json
+{"outcome":"invalid","reason":"signer-mismatch","algorithm":"Ed25519","signer":null,"text":"invalid: provided public key (…) is not the graph's signer (…)"}
+```
+
+`signer` is the verified key for a valid verdict and `null` otherwise. `reason` is one of
+`verified`, `content-hash-mismatch`, `unsupported-content-hash`, `unsupported-algorithm`,
+`signer-mismatch`, `high-s` and `does-not-verify`; more may be added, and a reader that does
+not know one reads `outcome`.
+
+### The complete-work mode
+
+By default verification stops as soon as it knows its answer. When the graph's
+`sig:signer` is not the key given, it answers before decoding `sig:value`; a value that
+does not decode, or a key of another algorithm, is an error before any math. A caller who
+times the answer can tell those cases apart. A trust check that answers them all with one
+sentence still shows, in its time, whether a signer id it was handed is one it knows
+(Decision 8 of the trust-set design, `docs/design/trust-set.md` in
+`ikigai-rs/ikigai-runtime`).
+
+`mode=complete` (and `ikigai_sign::verify_complete`) always does the signature math, then
+gives the **same answer as the default**, verdict or error:
+
+- It does not return at the signer pre-check, and it always decodes `sig:value`.
+- When the key cannot be used for the graph's `sig:algorithm` (left out, of another
+  algorithm, unreadable, or it did not resolve), it verifies against the **decoy** for the
+  graph's own algorithm: the key at the `decoy` template followed by `ed25519`, `es256`,
+  `ml-dsa-65` or `ed25519+ml-dsa-65` (`ikigai_sign::decoy_iri`). With no template it uses a
+  stand-in key built into this crate.
+- A value that does not decode is replaced, for the math only, by a stand-in signature of
+  the algorithm's shape.
+
+So a known signer with a wrong value, an unknown signer (no `key`, only the decoy), a key
+of another algorithm and a malformed value each cost one signature verification (two for
+the hybrid, one per half) on both paths; the tests count them
+(`src/tests/complete.rs`). A graph whose `sig:algorithm` this module does not verify gets no
+math in either mode. The default does not change.
+
+```text
+urn:sign:verify in=… sig=… mode=complete decoy=urn:iki:trust:decoy:algorithm: [key=…]
+```
+
+`decoy` is accepted only with `mode=complete`, and its IRIs follow the `key` rules (`urn:`
+or `file:`). With a decoy, `key` may be left out; then the decoy is the key the verdict is
+about. A decoy should be a public key whose private half nobody holds.
+
+What the mode does **not** even out, each a bounded step and not a signature verification:
+
+- **Key resolutions.** The decoy is resolved only when the key cannot be used, so a key of
+  another algorithm costs two resolutions where the other cases cost one (pinned by
+  `the_decoy_is_resolved_only_when_the_key_cannot_be_used`).
+- **Key parsing.** A key of another algorithm is parsed by more parsers (to name it in the
+  error) than one of the graph's algorithm, and an ML-DSA-65 public key is expanded when it
+  is parsed.
+- **The library's own work.** Each verification runs to its end, but the libraries
+  underneath are not documented as constant-time for public inputs. Counts are asserted;
+  time is not.
+
 ## Cacheability
 
 A signature is exactly as cacheable as the key it was made with. Both endpoints
@@ -340,7 +417,14 @@ in `sig:algorithm`; verification reads it from there, never from a length.
   this crate builds for `wasm32-unknown-unknown` and `aws-lc-rs` does not. Its output is pinned
   by known-answer tests against the LAMPS example key and FIPS 204 deterministic signing.
 
-## Unreleased (bare signatures and JWK export, a patch)
+## Unreleased (bare signatures and JWK export, a typed verdict, a patch)
+
+- Adds a typed verdict (ledger #5318): `verify`, `Verdict`, `Outcome`, `Reason`,
+  `VerifyError` and `MEDIA_VERDICT_JSON`, and `format=json` on `urn:sign:verify`
+  ([above](#a-typed-verdict)). The text answer is unchanged by a byte.
+- Adds `mode=complete` and `decoy` on `urn:sign:verify`, `verify_complete`, `decoy_iri` and
+  `MODE_COMPLETE` ([above](#the-complete-work-mode)). Additive: without `mode` the endpoint
+  works exactly as before.
 
 - Adds `urn:sign:raw`, `urn:sign:jwk` and `urn:sign:jwk-thumbprint` ([above](#bare-signatures-and-jwks)),
   the capability `CAP_SIGN_RAW` (`urn:cap:sign:raw`), `RAW_SIGNATURE_LEN`,
