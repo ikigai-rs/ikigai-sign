@@ -97,6 +97,24 @@
 //! thread is the keystore's to name and to cut — `tests/conformance.rs` pins both halves, and
 //! runs `ikigai-conformance` over [`space`] under both keystore kinds and both algorithms.
 //!
+//! ## Bare signatures and JWKs (ledger #4248)
+//!
+//! For protocols that carry a signature themselves (JWS, DPoP per RFC 9449, HTTP Message
+//! Signatures per RFC 9421), [`space`] also binds three doors:
+//!
+//! - **`urn:sign:raw`** (Source, **requires [`CAP_SIGN_RAW`]**): `in` + `key` as on
+//!   `urn:sign:sign`, answering the bare 64-byte signature (`application/octet-stream`):
+//!   Ed25519's `R‖S`, or ES256's `r‖s`, low-S. Only Ed25519 and P-256 keys. A bare signature
+//!   says nothing about what it is for, so two gates stand in front of it: the caller holds
+//!   `urn:cap:sign:raw` (which `urn:cap:sign` does not grant), and the key is one the host
+//!   named for it ([`space_with_raw_keys`]). [`space`] names none. Both refusals are
+//!   `Denied`, before the key is resolved.
+//! - **`urn:sign:jwk`** (open): the `key` SPKI public key as a JWK (`application/jwk+json`),
+//!   `OKP`/`Ed25519` (RFC 8037) or `EC`/`P-256` (RFC 7518), public members only. See [`jwk`].
+//! - **`urn:sign:jwk-thumbprint`** (open): its RFC 7638 SHA-256 thumbprint, base64url.
+//!
+//! Keys stay where they were: resolved through the kernel, read here, never answered.
+//!
 //! ## Multibase, Multikey and `did:key` (since 0.6.2)
 //!
 //! [`multikey`] holds the encodings Data Integrity proofs and `did:key` put around an Ed25519
@@ -118,8 +136,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod jwk;
 pub mod multikey;
 mod pq;
+mod raw;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -153,6 +173,30 @@ use std::sync::Arc;
 /// check earns its keep only where no kernel gate ran, on a detached invocation or a module
 /// shim, and it costs one string comparison.
 pub const CAP_SIGN: &str = "urn:cap:sign";
+
+/// The capability gating `urn:sign:raw`, which answers a bare signature (ledger
+/// #4248). A capability of its own, because a bare signature carries no purpose:
+/// [`CAP_SIGN`] signs a signature-graph that says what it signed, and holding it grants no
+/// bare signatures at all. Scopes compare exactly, so neither implies the other. Declared on
+/// the endpoint and enforced by the kernel before dispatch, then re-checked at entry, before
+/// any argument or key is read. The key must also be one the host named
+/// ([`space_with_raw_keys`]).
+///
+/// ```
+/// use ikigai_core::Capability;
+///
+/// assert_eq!(ikigai_sign::CAP_SIGN_RAW, "urn:cap:sign:raw");
+/// assert!(!Capability::scoped([ikigai_sign::CAP_SIGN]).allows(ikigai_sign::CAP_SIGN_RAW));
+/// ```
+pub const CAP_SIGN_RAW: &str = "urn:cap:sign:raw";
+
+/// The length of every bare signature `urn:sign:raw` answers: Ed25519's `R‖S` and ES256's
+/// `r‖s` (two fixed-width 32-byte big-endian integers, not DER) are both 64 bytes.
+///
+/// ```
+/// assert_eq!(ikigai_sign::RAW_SIGNATURE_LEN, 64);
+/// ```
+pub const RAW_SIGNATURE_LEN: usize = 64;
 
 /// The signature vocabulary as Turtle, deployed manually to <https://ikigai-rs.dev/ns/sign>.
 ///
@@ -1653,16 +1697,86 @@ async fn verify_body(
 /// The name [`space`] claims: `urn:iki:space:sign`.
 pub const SPACE_ID: &str = "urn:iki:space:sign";
 
-/// Mount the module at its conventional IRIs: `urn:sign:sign` (cap-gated) and
-/// `urn:sign:verify` (open). A host links this crate and mounts the returned space.
+/// Mount the module at its conventional IRIs: `urn:sign:sign` (cap-gated), `urn:sign:verify`
+/// (open), and (ledger #4248) `urn:sign:raw` (cap-gated, see [`space_with_raw_keys`]),
+/// `urn:sign:jwk` and `urn:sign:jwk-thumbprint` (open). A host links this crate and mounts
+/// the returned space.
 ///
-/// Configuration-free (two stateless doors, nothing read while building), so the space
-/// names itself [`SPACE_ID`]. The name goes on LAST: binding another door drops it.
+/// Configuration-free (stateless doors, nothing read while building), so the space names
+/// itself [`SPACE_ID`]. The name goes on LAST: binding another door drops it. Here no key is
+/// named for bare-byte signing, so `urn:sign:raw` refuses every key; a host that wants bare
+/// signatures mounts [`space_with_raw_keys`] instead.
 pub fn space() -> EndpointSpace {
+    doors(BTreeSet::new()).named(space_iri("sign"))
+}
+
+/// [`space`], with the keys a host names for **bare-byte signing** on `urn:sign:raw`.
+///
+/// A bare signature carries no purpose: a signature made for one protocol (a JWS, a DPoP
+/// proof, an HTTP Message Signature) could be offered to another. So a key signs bare bytes
+/// only when the host names it here, by the exact IRI a caller passes as `key=`, and the
+/// caller must also hold [`CAP_SIGN_RAW`]. A key not named is refused (`Denied`) before it is
+/// resolved; another spelling of a named key is not the name, and is refused too. Name a key
+/// kept for the one protocol it signs for, not one that also signs graphs or other protocols.
+///
+/// The space is **anonymous**: it holds different doors from [`space`] (a list of keys that
+/// sign), so it must not answer to [`SPACE_ID`]. A host that wants it named calls
+/// `.named(..)` with a name of its own.
+///
+/// ```
+/// use std::sync::Arc;
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     ArgRef, Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType,
+///     Representation, Request, Verb,
+/// };
+///
+/// // RFC 8037 appendix A.1's published Ed25519 private key (the RFC 8032 test 1 key), PKCS8.
+/// const KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
+///     MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n\
+///     -----END PRIVATE KEY-----\n";
+/// let key = FnEndpoint::new("key", |_| {
+///     Ok(Representation::new(ReprType::new("application/x-pem-file"), KEY))
+/// });
+/// let space = ikigai_sign::space_with_raw_keys(["urn:example:key:dpop"])
+///     .bind(Exact::new("urn:example:key:dpop"), key);
+/// let kernel = Kernel::new(Arc::new(space));
+/// let sign = |message: &str| {
+///     Request::new(Verb::Source, Iri::parse("urn:sign:raw").unwrap())
+///         .with_arg("in", ArgRef::Inline(message.as_bytes().to_vec()))
+///         .with_arg("key", ArgRef::Inline(b"urn:example:key:dpop".to_vec()))
+/// };
+///
+/// let raw = Capability::scoped([ikigai_sign::CAP_SIGN_RAW]);
+/// let signature = block_on(kernel.issue(sign("message"), &raw)).unwrap();
+/// assert_eq!(signature.repr_type.media_type, "application/octet-stream");
+/// assert_eq!(signature.bytes.len(), ikigai_sign::RAW_SIGNATURE_LEN);
+///
+/// // `urn:cap:sign` signs graphs; it signs no bare bytes.
+/// let graphs = Capability::scoped([ikigai_sign::CAP_SIGN]);
+/// assert!(block_on(kernel.issue(sign("message"), &graphs)).is_err());
+/// ```
+pub fn space_with_raw_keys<I, S>(keys: I) -> EndpointSpace
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    doors(keys.into_iter().map(Into::into).collect())
+}
+
+/// Every door the module binds; `raw_keys` are the key IRIs that may sign bare bytes.
+fn doors(raw_keys: BTreeSet<String>) -> EndpointSpace {
     EndpointSpace::new()
         .bind(Exact::new("urn:sign:sign"), Sign)
         .bind(Exact::new("urn:sign:verify"), Verify)
-        .named(space_iri("sign"))
+        .bind(
+            Exact::new("urn:sign:raw"),
+            raw::Raw {
+                keys: Arc::new(raw_keys),
+            },
+        )
+        .bind(Exact::new("urn:sign:jwk"), raw::Jwk)
+        .bind(Exact::new("urn:sign:jwk-thumbprint"), raw::JwkThumbprint)
 }
 
 /// `urn:sign:sign` — sign `in` bytes with the `key` private key, emitting the RDF
