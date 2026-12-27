@@ -80,9 +80,13 @@ use ikigai_core::{
 };
 use std::sync::{Arc, RwLock};
 
-/// The two endpoints `space()` binds, by description id.
+/// The endpoints `space()` binds, by description id.
 const SIGN: &str = "sign";
 const VERIFY: &str = "verify";
+/// Ledger #4248: the bare signature and the public key's JWK and thumbprint.
+const RAW: &str = "raw";
+const JWK: &str = "jwk";
+const THUMBPRINT: &str = "jwk-thumbprint";
 
 /// Where the fixture binds the keypair.
 const PRIVATE_IRI: &str = "urn:conformance:key:private";
@@ -197,7 +201,9 @@ struct Keystore {
 fn keystore(keys: &Keypair, threaded: bool) -> Keystore {
     let private = Arc::new(RwLock::new(keys.private));
     let thread = |name: &'static str| threaded.then_some(name);
-    let space = ikigai_sign::space()
+    // The host names the fixture's private key for bare-byte signing, so the walk can
+    // fire `raw`; `ikigai_sign::space()` names none (SPACE-NAME still checks that one).
+    let space = ikigai_sign::space_with_raw_keys([PRIVATE_IRI])
         .bind(
             Exact::new(PRIVATE_IRI),
             Key {
@@ -236,6 +242,11 @@ fn verify_request(message: &str, graph: &str) -> Request {
     Request::new(Verb::Source, Iri::parse("urn:sign:verify").unwrap())
         .with_arg("in", ArgRef::Inline(message.as_bytes().to_vec()))
         .with_arg("sig", ArgRef::Inline(graph.as_bytes().to_vec()))
+        .with_arg("key", ArgRef::Inline(PUBLIC_IRI.as_bytes().to_vec()))
+}
+
+fn public_key_request(endpoint: &str) -> Request {
+    Request::new(Verb::Source, Iri::parse(endpoint).unwrap())
         .with_arg("key", ArgRef::Inline(PUBLIC_IRI.as_bytes().to_vec()))
 }
 
@@ -294,18 +305,25 @@ fn suite(graph: &str, keystore: &Keystore) -> Suite {
                 .arg("sig", graph)
                 .arg("key", PUBLIC_IRI),
         )
+        .fixture(
+            Fixture::new(RAW, Verb::Source)
+                .arg("in", MESSAGE)
+                .arg("key", PRIVATE_IRI),
+        )
+        .fixture(Fixture::new(JWK, Verb::Source).arg("key", PUBLIC_IRI))
+        .fixture(Fixture::new(THUMBPRINT, Verb::Source).arg("key", PUBLIC_IRI))
 }
 
-/// The walk saw the two module endpoints and the two fixture keys, one Source
+/// The walk saw the five module endpoints and the two fixture keys, one Source
 /// action each, and skipped no check. A third module endpoint bound without a line
 /// here would be held to a weaker standard; a declared id that binds nothing is a
 /// stale list.
 fn assert_shape(report: &Report) {
     assert_eq!(
-        report.endpoints, 4,
-        "sign, verify, key-private, key-public: {report}"
+        report.endpoints, 7,
+        "sign, verify, raw, jwk, jwk-thumbprint, key-private, key-public: {report}"
     );
-    assert_eq!(report.actions, 4, "one Source action each: {report}");
+    assert_eq!(report.actions, 7, "one Source action each: {report}");
     // Since 0.11.0 every check runs by default, DATATYPES and FAILURES included, and
     // since 0.12.0 BODIES and BODY-INPUTS: none may be skipped.
     assert_eq!(
@@ -328,6 +346,9 @@ fn conforms() {
         let report = suite(&graph, &ks)
             .cacheable(SIGN)
             .cacheable(VERIFY)
+            .cacheable(RAW)
+            .cacheable(JWK)
+            .cacheable(THUMBPRINT)
             .run_blocking(kernel);
         // Printed even when clean (`--nocapture`): the report is the record.
         eprintln!("[{} keystore]\n{report}", keys.algorithm);
@@ -397,7 +418,16 @@ fn over_a_live_keystore_nothing_is_cached() {
         .collect();
     assert_eq!(
         unprobed,
-        [SIGN, VERIFY, "key-private", "key-public"].map(|e| (e, Check::Bodies)),
+        [
+            SIGN,
+            VERIFY,
+            RAW,
+            JWK,
+            THUMBPRINT,
+            "key-private",
+            "key-public"
+        ]
+        .map(|e| (e, Check::Bodies)),
         "{report}"
     );
     assert!(
@@ -466,8 +496,9 @@ fn a_rotated_key_is_cut_and_the_signature_recomputes() {
 /// What `ikigai-conformance` 0.1.0 does not check (its PENDING #11): a declared
 /// output that is not an RDF face is never compared with what the action serves.
 /// Read by hand, then pinned: `sign` declares and serves `text/turtle`, `verify`
-/// declares and serves `text/plain` (each with a `charset` parameter the
-/// comparison ignores).
+/// and `jwk-thumbprint` declare and serve `text/plain` (each with a `charset`
+/// parameter the comparison ignores), `raw` `application/octet-stream` and `jwk`
+/// `application/jwk+json`.
 #[test]
 fn declared_outputs_are_the_media_types_served() {
     let Keystore { kernel, .. } = keystore(&ED25519, true);
@@ -482,6 +513,32 @@ fn declared_outputs_are_the_media_types_served() {
             issue(
                 &kernel,
                 verify_request(MESSAGE, &graph),
+                &Capability::root(),
+            ),
+        ),
+        (
+            "urn:sign:raw",
+            issue(
+                &kernel,
+                Request::new(Verb::Source, Iri::parse("urn:sign:raw").unwrap())
+                    .with_arg("in", ArgRef::Inline(MESSAGE.as_bytes().to_vec()))
+                    .with_arg("key", ArgRef::Inline(PRIVATE_IRI.as_bytes().to_vec())),
+                &Capability::scoped([ikigai_sign::CAP_SIGN_RAW]),
+            ),
+        ),
+        (
+            "urn:sign:jwk",
+            issue(
+                &kernel,
+                public_key_request("urn:sign:jwk"),
+                &Capability::root(),
+            ),
+        ),
+        (
+            "urn:sign:jwk-thumbprint",
+            issue(
+                &kernel,
+                public_key_request("urn:sign:jwk-thumbprint"),
                 &Capability::root(),
             ),
         ),

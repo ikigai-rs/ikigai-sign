@@ -10,12 +10,13 @@ how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-sign/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-sign/security/advisories/new) |
-| Last reviewed | 2026-11-12 |
+| Last reviewed | 2026-12-27 |
 
 ## What it emits that people read
 
-This is a library: two endpoints a host binds. Everything it emits is text, all of it in
-`src/lib.rs` and, for the encoding refusals, `src/multikey.rs`.
+This is a library: five endpoints a host binds. Everything it emits is text except the bare
+signature from `urn:sign:raw`, which is 64 bytes of binary. The text comes from `src/lib.rs`,
+`src/raw.rs` and `src/jwk.rs` and, for the encoding refusals, `src/multikey.rs`.
 
 - **The verdict** from `urn:sign:verify`, as `text/plain` (`Verdict::render`): one line,
   `valid: signed by <base64 public key> (algorithm Ed25519)` or `invalid: <reason>`, where the
@@ -34,6 +35,19 @@ This is a library: two endpoints a host binds. Everything it emits is text, all 
   The same sentence names ML-DSA-65 and Ed25519 + ML-DSA-65 hybrid keys (since 0.7.1). An
   `invalid` hybrid verdict says which half failed: `signature does not verify against the
   provided public key (the ML-DSA-65 signature fails)`.
+
+- **Bare signatures, JWKs and their refusals** (ledger #4248, `src/raw.rs` and `src/jwk.rs`).
+  `urn:sign:raw` answers 64 bytes of binary (`application/octet-stream`), not text: a host
+  that shows them chooses an encoding. `urn:sign:jwk` answers one line of JSON, for example
+  `{"crv":"Ed25519","kty":"OKP","x":"11qY…"}`, and `urn:sign:jwk-thumbprint` answers one
+  43-character base64url line. Their refusals are sentences. A caller without the capability
+  gets `urn:sign:raw requires the urn:cap:sign:raw capability; urn:cap:sign alone signs only
+  a signature-graph`. A key the host did not name gets `urn:sign:raw: the host has not named
+  the key `…` for signing bare bytes; a host names each such key when it mounts the module
+  (ikigai_sign::space_with_raw_keys)`. A private key given to a JWK door gets `not a public
+  key: this is a private key; give the SPKI public key (`openssl pkey -pubout` writes it)`,
+  and a post-quantum key gets `the key is an ML-DSA-65 key; bare-byte signing takes an
+  Ed25519 or P-256 (ES256) key`.
 
 - **Encoding refusals** from `ikigai_sign::multikey` (`MultikeyError`'s display): one
   sentence that starts `not ` and says what was expected, such as `not a base58-btc multibase
@@ -78,7 +92,8 @@ host interface, evaluate pronunciation or establish usability with assistive tec
 | Capability denial and one-shot recovery hint | Pass | `src/tests.rs`: `sign_without_cap_is_typed_denied` checks the error type; `ed25519_refuses_a_one_shot_body_and_names_spill` checks the argument and `urn:stream:spill` hint. They do not evaluate the displayed denial or the ease of following the hint. |
 | Signature-graph structure and literal escaping | Pass | `src/tests.rs`: `signature_graph_parses_as_rdf_with_expected_triples`, `turtle_string_escapes_every_reserved_character` and `turtle_string_output_round_trips_through_a_turtle_parser`. Check RDF structure and escaping for fixtures, not human navigation of Turtle. |
 | Encoding refusals say what is expected | Pass | `src/multikey/tests.rs`: `every_refusal_says_what_is_expected` asserts each `MultikeyError` message starts `not ` and names the expected form; `each_malformed_value_is_refused_with_its_reason` checks which refusal each malformed value gets. Added with 0.6.2; not part of the 2026-11-12 run above. |
-| Output media types | Pass | `tests/conformance.rs`: `declared_outputs_are_the_media_types_served` checks declared versus served types; not their presentation in a host. |
+| Bare-signature and JWK refusals name the capability, the key or what is expected | Pass | `cargo test --all-targets` on 2026-12-27 (rustc 1.100.1 and 1.89.0, all tests passed). `tests/raw_jwk_4248.rs`: `a_caller_without_the_raw_capability_is_denied_before_any_key_is_read` (names `urn:cap:sign:raw`), `a_key_the_host_did_not_name_is_refused_before_it_is_read` (names the key and `space_with_raw_keys`), `a_private_key_is_refused_by_the_jwk_endpoints_without_echoing_it` (says `not a public key` and what to give instead); `src/tests.rs`: `raw_refuses_a_post_quantum_key_by_name`. These check the wording is present, not that it is understood. |
+| Output media types | Pass | `tests/conformance.rs`: `declared_outputs_are_the_media_types_served` checks declared versus served types for all five endpoints (since ledger #4248); not their presentation in a host. |
 | Complete output review for color, control sequences and markup | Blocked | Historical source review recorded 2026-10-31 was not a test and is not repeated by CI. No comprehensive output audit, including input-derived and dependency-provided text, was run for this update. |
 | Browser presentation and manual keyboard | Blocked | No host browser or terminal interface was exercised and no person performed a keyboard pass in this update. The library supplies no interactive interface to test on its own. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker was run; no host rendering or checker is configured in this repository. Rust correctness tests do not replace this check. |
@@ -96,6 +111,8 @@ Found by reading the source on 2026-10-31:
   the signer-mismatch verdict carries two, and the hash-mismatch verdict carries two 64-digit hex
   digests. These may be difficult to compare by ear; screen reader behavior has not been
   tested. There is no shorter form (a fingerprint) to compare.
+- **A JWK and a thumbprint are opaque strings too.** The thumbprint is the shorter form for
+  comparing keys (43 characters), but it is still base64url, read character by character.
 - **Some errors carry a dependency's own wording.** Key and graph parse failures append the
   underlying library's error text (`…: {e}`), which this repository does not control and which
   may not say what to do.
@@ -126,3 +143,4 @@ through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-si
 |---|---|
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record current main test evidence and explicit blocked checks; clarify coverage limits and retain dated source-review limitations. |
+| 2026-12-27 | Add the bare signature, the JWK, the thumbprint and their refusals (ledger #4248). |

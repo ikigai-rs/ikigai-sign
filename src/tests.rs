@@ -337,6 +337,62 @@ fn sign_without_cap_is_typed_denied() {
     assert!(!err.is_transient(), "Denied is permanent");
 }
 
+/// `urn:sign:raw`'s own entry checks, with no kernel gate in front (a detached invocation, as
+/// a module shim would make one): without `urn:cap:sign:raw` it is `Denied` naming the
+/// capability, and with it a key the host did not name is `Denied` too. Detached, nothing
+/// could resolve a key anyway; both refusals come before the attempt.
+#[test]
+fn raw_refuses_at_entry_without_the_capability_or_a_named_key() {
+    let raw = raw::Raw {
+        keys: Arc::new(BTreeSet::from(["urn:test:named".to_string()])),
+    };
+    let bindings = ikigai_core::Bindings::new();
+    let request = |key: &str| {
+        Request::new(Verb::Source, Iri::parse("urn:sign:raw").unwrap())
+            .with_arg("in", ArgRef::Inline(b"m".to_vec()))
+            .with_arg("key", ArgRef::Inline(key.as_bytes().to_vec()))
+    };
+    let named = request("urn:test:named");
+    for cap in [
+        Capability::scoped([CAP_SIGN]),
+        Capability::scoped(["urn:cap:other"]),
+    ] {
+        let err = block_on(raw.invoke(&Invocation::detached(&named, &bindings, &cap))).unwrap_err();
+        assert!(matches!(err, CoreError::Denied(_)), "{err:?}");
+        assert!(err.to_string().contains(CAP_SIGN_RAW), "{err}");
+    }
+    let cap = Capability::scoped([CAP_SIGN_RAW]);
+    let unnamed = request("urn:test:unnamed");
+    let err = block_on(raw.invoke(&Invocation::detached(&unnamed, &bindings, &cap))).unwrap_err();
+    assert!(matches!(err, CoreError::Denied(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("has not named the key `urn:test:unnamed`"),
+        "{err}"
+    );
+    // The named key passes both checks and fails only at resolution: detached, there is no
+    // kernel to resolve it through. That is a different error, not `Denied`.
+    let err = block_on(raw.invoke(&Invocation::detached(&named, &bindings, &cap))).unwrap_err();
+    assert!(!matches!(err, CoreError::Denied(_)), "{err:?}");
+}
+
+/// The post-quantum keys sign graphs, not bare bytes: no JWS or RFC 9421 algorithm names
+/// them, and the refusal says which keys are taken.
+#[test]
+fn raw_refuses_a_post_quantum_key_by_name() {
+    let pem = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vector/ml-dsa-65/seed.priv.pem"
+    ))
+    .unwrap();
+    let signer = AnySigner::parse(&pem).unwrap();
+    let err = raw::raw_sign(b"m", &signer).unwrap_err();
+    assert_eq!(
+        err,
+        "the key is an ML-DSA-65 key; bare-byte signing takes an Ed25519 or P-256 (ES256) key"
+    );
+}
+
 #[test]
 fn verify_needs_no_capability() {
     let k = kernel();

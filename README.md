@@ -12,6 +12,15 @@ Two endpoints:
 | `urn:sign:sign` | Source | **`urn:cap:sign`** (declared = kernel-enforced) | bytes + `key=<uri>` → an RDF signature-graph |
 | `urn:sign:verify` | Source | open | bytes + `sig=<graph>` + `key=<pubkey>` → a verdict |
 
+And, for protocols that carry the signature themselves (JWS, DPoP, HTTP Message Signatures),
+three more ([below](#bare-signatures-and-jwks)):
+
+| endpoint | verb | capability | in → out |
+|---|---|---|---|
+| `urn:sign:raw` | Source | **`urn:cap:sign:raw`**, and a key the host named | bytes + `key=<uri>` → the bare 64-byte signature |
+| `urn:sign:jwk` | Source | open | `key=<pubkey>` → its JWK |
+| `urn:sign:jwk-thumbprint` | Source | open | `key=<pubkey>` → its RFC 7638 thumbprint |
+
 Signing is authority, so it's capability-gated; verification uses only public
 keys, so it's open.
 
@@ -245,12 +254,50 @@ openssl pkeyutl -verify -pubin -inkey signer-pub.pem -rawin -in record.ttl -sigf
 ## Using it from a host
 
 ```rust,ignore
-let space = ikigai_sign::space(); // binds urn:sign:sign + urn:sign:verify
+let space = ikigai_sign::space(); // binds urn:sign:sign, verify, raw, jwk, jwk-thumbprint
+// Or, naming the keys that may sign bare bytes:
+let space = ikigai_sign::space_with_raw_keys(["urn:secret:dpop-key"]);
 ```
 
-The space names itself `urn:iki:space:sign` (`ikigai_sign::SPACE_ID`): it is configuration-free.
+`space()` names itself `urn:iki:space:sign` (`ikigai_sign::SPACE_ID`): it is
+configuration-free, and names no key for bare-byte signing. `space_with_raw_keys` is
+anonymous, since it holds different doors; name it yourself if you want it named.
 
 Both endpoints (and the crypto) are wasm-clean.
+
+## Bare signatures and JWKs
+
+JWS, DPoP (RFC 9449) and HTTP Message Signatures (RFC 9421) carry a signature themselves, so
+they need the signature bytes, not a graph about them, and the public key as a JWK.
+
+- **`urn:sign:raw`** signs `in` with `key` and answers the signature, 64 bytes,
+  `application/octet-stream`: Ed25519's `R‖S`, or ES256's `r‖s` (fixed width, not DER,
+  low-S, RFC 6979 deterministic). They are the same bytes as the `sig:value` that
+  `urn:sign:sign` writes for the same message and key. ML-DSA-65 and hybrid keys are
+  refused, because no JWS or RFC 9421 algorithm names them.
+- **`urn:sign:jwk`** reads an SPKI public key and answers its JWK: `{"crv":"Ed25519",
+  "kty":"OKP","x":…}` (RFC 8037) or `{"crv":"P-256","kty":"EC","x":…,"y":…}` (RFC 7518). It
+  writes only the required members, in the order RFC 7638 hashes them, so no private member
+  (`d`) can appear. A private key handed to it is refused, and the refusal says so.
+- **`urn:sign:jwk-thumbprint`** answers the RFC 7638 SHA-256 thumbprint of that JWK in
+  base64url: a DPoP `jkt`.
+- `ikigai_sign::jwk::PublicJwk` does the same in Rust, without a kernel.
+
+**Who may sign bare bytes.** A bare signature carries no purpose, so a signature made for
+one protocol could be offered to another. Two gates stand in front of `urn:sign:raw`:
+
+1. The caller holds **`urn:cap:sign:raw`**. Holding `urn:cap:sign` grants no bare
+   signatures. Without the capability, the call is `Denied` before any argument or key is
+   read.
+2. The key is one the **host named**:
+   `ikigai_sign::space_with_raw_keys(["urn:secret:dpop-key"])`. The match is on the exact
+   `key=` IRI, and any other key is `Denied` before it is resolved. `space()` names none, so
+   until a host names a key, nothing signs bare bytes. Name a key kept for the one protocol it
+   signs for.
+
+The tests check this against published vectors: RFC 8037 appendix A (the Ed25519 JWK, its
+thumbprint and its signature), RFC 7515 appendix A.3 (the ES256 JWK and its published
+signature) and the DPoP key and `jkt` of RFC 9449.
 
 ## Multibase, Multikey and did:key
 
@@ -292,6 +339,16 @@ in `sig:algorithm`; verification reads it from there, never from a length.
 - The implementation is RustCrypto's pure-Rust `ml-dsa` 0.1 (not yet audited), chosen because
   this crate builds for `wasm32-unknown-unknown` and `aws-lc-rs` does not. Its output is pinned
   by known-answer tests against the LAMPS example key and FIPS 204 deterministic signing.
+
+## Unreleased (bare signatures and JWK export, a patch)
+
+- Adds `urn:sign:raw`, `urn:sign:jwk` and `urn:sign:jwk-thumbprint` ([above](#bare-signatures-and-jwks)),
+  the capability `CAP_SIGN_RAW` (`urn:cap:sign:raw`), `RAW_SIGNATURE_LEN`,
+  `space_with_raw_keys` and the `jwk` module. Additive: `urn:sign:sign` and `urn:sign:verify`
+  are unchanged, and no existing caller gains a bare signature. A caller needs the new
+  capability, and the host must name the key.
+- `space()` binds the three new doors, so a host that walks the space (a catalog, a
+  conformance run) sees five endpoints where it saw two.
 
 ## 0.7.1 (ML-DSA-65 and the hybrid)
 
@@ -433,7 +490,8 @@ reaches them on their next resolve.
 
 ## Accessibility
 
-Everything this crate emits is text: the verify verdict, the signature-graph and its refusals.
+Everything this crate emits is text (the verify verdict, the signature-graph, the JWK, the
+thumbprint and the refusals) except the bare signature, which is 64 bytes of binary.
 [ACCESSIBILITY.md](ACCESSIBILITY.md) says what that text is, the rules it follows, what is not
 tested, and how to report a barrier.
 
