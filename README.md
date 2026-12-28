@@ -457,7 +457,7 @@ in `sig:algorithm`; verification reads it from there, never from a length.
   this crate builds for `wasm32-unknown-unknown` and `aws-lc-rs` does not. Its output is pinned
   by known-answer tests against the LAMPS example key and FIPS 204 deterministic signing.
 
-## Unreleased (bare signatures and JWK export, a typed verdict, a patch)
+## 0.7.2 (2026-12-27: bare signatures and JWK export, a typed verdict, a patch)
 
 - Adds a typed verdict (ledger #5318): `verify`, `Verdict`, `Outcome`, `Reason`,
   `VerifyError` and `MEDIA_VERDICT_JSON`, and `format=json` on `urn:sign:verify`

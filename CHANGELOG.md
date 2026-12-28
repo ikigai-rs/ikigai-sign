@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.2 (2026-12-27)
+
 ### Added
 
 - `urn:sign:raw`: signs bytes and answers the bare 64-byte signature (Ed25519 `R‖S`, ES256
