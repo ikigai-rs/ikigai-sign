@@ -196,20 +196,60 @@ urn:sign:verify in=… sig=… mode=complete decoy=urn:iki:trust:decoy:algorithm
 ```
 
 `decoy` is accepted only with `mode=complete`, and its IRIs follow the `key` rules (`urn:`
-or `file:`). With a decoy, `key` may be left out; then the decoy is the key the verdict is
-about. A decoy should be a public key whose private half nobody holds.
+or `file:`). With a decoy, `key` may be left out. Then the math runs against the decoy, but
+**a decoy never answers `valid`**: where its signature would verify, the answer is
+`invalid: signature does not verify against the provided public key`, the sentence a failed
+signature gets. A decoy should still be a public key whose private half nobody holds.
 
-What the mode does **not** even out, each a bounded step and not a signature verification:
+More rules of the mode:
+
+- **An unresolvable decoy.** With `key` given, a decoy that does not resolve is not the
+  answer: the key's answer stands, and the math falls back to the built-in stand-in. With
+  no `key`, the decoy's resolution error is the answer, after the math against the
+  stand-in.
+- **An unsupported `sig:algorithm`** gets no math and no decoy, but with `key` given it still
+  costs one key resolution (the key is resolved before the graph's algorithm is looked at).
+- **The cache.** By default every answer is as cacheable as its key. In the mode only a
+  `valid` verdict is cacheable: an `invalid` one, like every error, is computed afresh on
+  each request, so a repeated request cannot skip the math and show which signers are
+  known.
+- **Ed25519's order checks.** `verify_strict` returns before its math when `R` is not a
+  curve point or `R` or the key is of small order. The mode runs the math first and
+  combines the results after, for Ed25519 and the hybrid's Ed25519 half.
+- **Key parsing.** Each key is parsed once and reused. An ML-DSA-65 public key is expanded
+  when it is parsed, which costs more than a verification, so the mode expands exactly
+  one in every case of an ML-DSA-65 or hybrid graph (the key the math runs against, or the
+  stand-in, decoded afresh) and none for Ed25519 and ES256 graphs: naming a key of another
+  algorithm in an error reads its SPKI header and never expands it. The tests count both
+  (`every_case_expands_the_same_number_of_ml_dsa_keys`).
+
+What the mode does **not** even out:
 
 - **Key resolutions.** The decoy is resolved only when the key cannot be used, so a key of
   another algorithm costs two resolutions where the other cases cost one (pinned by
   `the_decoy_is_resolved_only_when_the_key_cannot_be_used`).
-- **Key parsing.** A key of another algorithm is parsed by more parsers (to name it in the
-  error) than one of the graph's algorithm, and an ML-DSA-65 public key is expanded when it
-  is parsed.
+- **Parsing a key of another algorithm.** It is tried by more parsers, to name it in the
+  error, than a key of the graph's algorithm, and then the decoy is parsed as well. For an
+  ML-DSA-65 or hybrid graph the expansion count stays one; the Ed25519 and P-256 parses
+  around it differ.
 - **The library's own work.** Each verification runs to its end, but the libraries
   underneath are not documented as constant-time for public inputs. Counts are asserted;
   time is not.
+
+Measured costs, one public-key parse and one prepare-and-verify of a short message, per
+algorithm (`cargo test --release --lib -- --ignored --nocapture measure_costs`, Rust 1.100.1,
+an arm64 Mac, mean of 500; two runs, the higher figure given):
+
+| Algorithm | One key parse | One verification |
+| --- | --- | --- |
+| Ed25519 | 6 µs | 46 µs |
+| ES256 | 0.8 µs | 169 µs |
+| ML-DSA-65 | 46 µs | 31 µs |
+| Ed25519+ML-DSA-65 | 36 µs | 49 µs (both halves) |
+
+So for ML-DSA-65 a parse is not a small step beside the verification: it costs more. That is
+why the mode makes the number of expansions the same in every case, instead of leaving it
+out of the count.
 
 ## Cacheability
 

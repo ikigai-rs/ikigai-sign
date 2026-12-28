@@ -10,6 +10,7 @@ use std::sync::Arc;
 std::thread_local! {
     /// Signature verifications made on this thread (see `note_verification`).
     pub(crate) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ML_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Two real Ed25519 keypairs, generated with `openssl genpkey -algorithm ed25519` (PKCS8

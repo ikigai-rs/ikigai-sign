@@ -20,10 +20,16 @@
 //! only done. A graph whose `sig:algorithm` this module does not verify gets no math in
 //! either mode (there is no algorithm to do it with), and the same verdict.
 //!
-//! What it does not even out: parsing a key of another algorithm costs a different amount
-//! from parsing one of the graph's; the decoy is resolved only when the key cannot be used;
-//! and ML-DSA-65's public key is expanded when it is parsed. Each is one bounded step, not a
-//! signature verification. See the README.
+//! With no `key`, the math runs against the decoy, but the decoy never answers `valid`: a
+//! verified decoy answers what a failed signature does. Under the endpoint, only a `valid`
+//! verdict of the mode is cacheable. Ed25519's math runs even when `R` or the key fails
+//! `verify_strict`'s order checks. Each key is parsed once, and an ML-DSA-65 or hybrid graph
+//! expands exactly one ML-DSA-65 key in every case (about 36 to 46 us, more than the
+//! verification's 31 us: measured numbers per algorithm are in the README).
+//!
+//! What it does not even out: the decoy is resolved only when the key cannot be used, and a
+//! key of another algorithm is tried by more of the cheap Ed25519 and P-256 parsers, to name
+//! it. See the README.
 
 use crate::*;
 use std::sync::OnceLock;
@@ -62,13 +68,14 @@ pub(crate) fn supported(algorithm: &str) -> bool {
     segment(algorithm).is_some()
 }
 
-/// Whether `bytes` is a public key the graph's `algorithm` can verify with.
+/// Whether `bytes` is a public key the graph's `algorithm` can verify with. It parses no
+/// ML-DSA-65 key: it makes the checks that decide whether one parses, and no more.
 pub(crate) fn key_usable(algorithm: &str, bytes: &[u8]) -> bool {
     match algorithm {
         ALG_ED25519 => ed25519_public(bytes).is_ok(),
         ALG_ES256 => p256_public(bytes).is_ok(),
-        ALG_ML_DSA_65 => pq::parse_ml_public(bytes).is_some(),
-        ALG_ED25519_ML_DSA_65 => pq::parse_hybrid_public(bytes).is_ok(),
+        ALG_ML_DSA_65 => pq::ml_public_der(bytes).is_some(),
+        ALG_ED25519_ML_DSA_65 => pq::hybrid_public_der(bytes).is_ok(),
         _ => false,
     }
 }
@@ -78,12 +85,13 @@ pub(crate) fn key_usable(algorithm: &str, bytes: &[u8]) -> bool {
 ///
 /// `public_key` is the signer's key, if the caller has one. `decoy` is asked for the decoy
 /// public key of the graph's `sig:algorithm` (its argument) when that key is needed: when
-/// `public_key` is `None`, or cannot be used for that algorithm. With no key, the decoy is
-/// the key the verdict is about; with an unusable key, the answer is that key's error, and
-/// the decoy is only verified against.
+/// `public_key` is `None`, or cannot be used for that algorithm. With no key, the verdict is
+/// about the decoy, but it is never `valid`: a decoy that verifies answers what a failed
+/// signature does. With an unusable key, the answer is that key's error, and the decoy is
+/// only verified against.
 ///
 /// The answer is [`crate::verify`]'s for the same key. It is never `valid` where that would
-/// not be.
+/// not be, and never `valid` without a key.
 ///
 /// ```
 /// // An Ed25519 graph, checked against a P-256 key: the default's error, after the math.
@@ -130,39 +138,52 @@ pub(crate) struct Plan {
     /// high-S signature, a value or key that cannot be used, an unsupported algorithm);
     /// `None` when the math decides, and then `work` is the default's own check.
     decided: Option<Result<Verdict, String>>,
+    /// There was no `key`: the verdict is about the decoy, and a decoy is never the signer
+    /// the caller asked about, so its math never answers `valid` (ledger #5318).
+    decoy_only: bool,
 }
 
 /// Plan the mode for `fields`: `key` is the key the verdict is about (the decoy when there is
-/// none), and the first of `key` and `decoy` that the graph's algorithm can use is the key
-/// the math runs against, else the built-in stand-in.
+/// none, which can never make the answer `valid`), and the first of `key` and `decoy` that
+/// the graph's algorithm can use is the key the math runs against, else the built-in
+/// stand-in. Each key is parsed at most once, and exactly one is parsed in every case where
+/// the algorithm's keys are costly to parse (ML-DSA-65 and the hybrid): see the README.
 pub(crate) fn plan(fields: &SigFields, key: Option<&[u8]>, decoy: Option<&[u8]>) -> Plan {
     if !supported(&fields.algorithm) {
         return Plan {
             work: None,
             decided: Some(Ok(unsupported_algorithm_verdict(&fields.algorithm))),
+            decoy_only: false,
         };
     }
-    // The default's own preparation, with its errors and early verdicts, unchanged.
-    let default = match key.or(decoy) {
-        Some(k) => prepare_check(fields, k),
-        None => Err(format!(
-            "no public key to verify the {} signature with: give `key`, or a `decoy` template",
-            fields.algorithm
-        )),
+    let decoy_only = key.is_none();
+    let usable = |k: &[u8]| parse_key(&fields.algorithm, k).ok().flatten();
+    // The default's own preparation, with its errors and early verdicts, unchanged; the key
+    // it parses is the one the math reuses.
+    let (default, math_key) = match key.or(decoy).map(|k| parse_key(&fields.algorithm, k)) {
+        Some(Ok(Some(parsed))) => (prepare_parsed(fields, &parsed), Some(parsed)),
+        // A key of another algorithm, or unreadable: its error, after the math against the
+        // decoy when there is one (a usable `key` is never followed by a decoy).
+        Some(Err(e)) => (Err(e), key.and(decoy).and_then(usable)),
+        Some(Ok(None)) | None => (
+            Err(format!(
+                "no public key to verify the {} signature with: give `key`, or a `decoy` template",
+                fields.algorithm
+            )),
+            None,
+        ),
     };
-    match default {
-        Ok(Check::Decided(verdict)) => Plan {
-            work: stand_in_check(fields, [key, decoy]),
-            decided: Some(Ok(verdict)),
-        },
-        Ok(check) => Plan {
-            work: Some(check),
-            decided: None,
-        },
-        Err(e) => Plan {
-            work: stand_in_check(fields, [key, decoy]),
-            decided: Some(Err(e)),
-        },
+    let (work, decided) = match default {
+        Ok(Check::Decided(verdict)) => {
+            (stand_in_check(fields, math_key.as_ref()), Some(Ok(verdict)))
+        }
+        Ok(check) => (Some(check), None),
+        Err(e) => (stand_in_check(fields, math_key.as_ref()), Some(Err(e))),
+    };
+    Plan {
+        work,
+        decided,
+        decoy_only,
     }
 }
 
@@ -172,11 +193,21 @@ pub(crate) fn verify_message_complete(
     fields: &SigFields,
     plan: Plan,
 ) -> Result<Verdict, String> {
-    let Plan { mut work, decided } = plan;
+    let Plan {
+        mut work,
+        decided,
+        decoy_only,
+    } = plan;
     if let Some(work) = &mut work {
         work.update(message);
     }
-    conclude(fields, Sha256::new_with_prefix(message), work, decided)
+    conclude(
+        fields,
+        Sha256::new_with_prefix(message),
+        work,
+        decided,
+        decoy_only,
+    )
 }
 
 /// The mode over a streamed message: the twin of [`verify_body`], reading it once, always
@@ -186,7 +217,11 @@ pub(crate) async fn verify_body_complete(
     fields: &SigFields,
     plan: Plan,
 ) -> CoreResult<Result<Verdict, String>> {
-    let Plan { mut work, decided } = plan;
+    let Plan {
+        mut work,
+        decided,
+        decoy_only,
+    } = plan;
     let mut digest = Sha256::new();
     read_pass(message, |chunk| {
         digest.update(chunk);
@@ -195,7 +230,7 @@ pub(crate) async fn verify_body_complete(
         }
     })
     .await?;
-    Ok(conclude(fields, digest, work, decided))
+    Ok(conclude(fields, digest, work, decided, decoy_only))
 }
 
 /// Do the math, then answer in the default's order: the digest tag, the content hash, then
@@ -205,8 +240,9 @@ fn conclude(
     digest: Sha256,
     work: Option<Check>,
     decided: Option<Result<Verdict, String>>,
+    decoy_only: bool,
 ) -> Result<Verdict, String> {
-    let worked = work.map(|w| w.finish(digest.clone()));
+    let worked = work.map(|w| w.finish(digest.clone(), true));
     let signed_hex = match content_hash_sha256_hex(&fields.content_hash) {
         Ok(hex) => hex,
         Err(tag) => return Ok(unsupported_hash_verdict(&fields.algorithm, tag)),
@@ -218,25 +254,34 @@ fn conclude(
     match decided {
         Some(answer) => answer,
         // `decided` is `None` only when `work` is the default's own check, which ran.
-        None => Ok(worked.unwrap_or_else(|| does_not_verify(&fields.algorithm, None))),
+        None => Ok(match worked {
+            // The decoy verified: it signed this graph, but it is not a key the caller asked
+            // about. The answer a failed signature gets.
+            Some(v) if v.is_valid() && decoy_only => does_not_verify(&fields.algorithm, None),
+            Some(v) => v,
+            None => does_not_verify(&fields.algorithm, None),
+        }),
     }
 }
 
-/// The check the math runs when the default decided without it: against the first of
-/// `keys` the algorithm can use (else the stand-in key), over the decoded `sig:value` where
-/// it has the algorithm's shape (else the stand-in signature). Its verdict is never used.
-fn stand_in_check(fields: &SigFields, keys: [Option<&[u8]>; 2]) -> Option<Check> {
+/// The check the math runs when the default decided without it: against `key` (the first of
+/// the caller's key and the decoy the algorithm can use, already parsed), else the stand-in
+/// key, over the decoded `sig:value` where it has the algorithm's shape (else the stand-in
+/// signature). Its verdict is never used.
+fn stand_in_check(fields: &SigFields, key: Option<&ParsedKey>) -> Option<Check> {
     let stand_in = stand_in()?;
-    let keys = keys.into_iter().flatten();
     // Always decoded, whatever else is wrong.
     let value = B64.decode(fields.value_b64.as_bytes()).ok();
     let unused = String::new;
-    Some(match fields.algorithm.as_str() {
-        ALG_ED25519 => {
-            let key = keys
-                .filter_map(|k| ed25519_public(k).ok())
-                .next()
-                .unwrap_or(stand_in.ed_key);
+    // The stand-in ML-DSA-65 key is decoded (expanded) afresh each time, as a caller's key
+    // would be, so a case with no usable key costs the same expansion as one with a key.
+    let stand_in_ml = || pq::decode_ml_public(&stand_in.ml_der).map(Box::new);
+    Some(match (fields.algorithm.as_str(), key) {
+        (ALG_ED25519, key) => {
+            let key = match key {
+                Some(ParsedKey::Ed25519(k)) => *k,
+                _ => stand_in.ed_key,
+            };
             let (verifier, signature) = ed25519_verifier(&key, value.as_deref(), stand_in)?;
             Check::Ed25519 {
                 verifier: Box::new(verifier),
@@ -244,42 +289,42 @@ fn stand_in_check(fields: &SigFields, keys: [Option<&[u8]>; 2]) -> Option<Check>
                 signer_b64: unused(),
             }
         }
-        ALG_ES256 => {
-            let key = keys
-                .filter_map(|k| p256_public(k).ok())
-                .next()
-                .unwrap_or(stand_in.p256_key);
+        (ALG_ES256, key) => {
+            let key = match key {
+                Some(ParsedKey::Es256(k)) => k.clone(),
+                _ => Box::new(stand_in.p256_key),
+            };
             let signature = value
                 .and_then(|v| P256Signature::from_slice(&v).ok())
                 .map(|s| s.normalize_s().unwrap_or(s))
                 .unwrap_or(stand_in.p256_sig);
             Check::Es256 {
-                key: Box::new(key),
+                key,
                 signature,
                 signer_b64: unused(),
             }
         }
-        ALG_ML_DSA_65 => {
-            let key = keys
-                .filter_map(pq::parse_ml_public)
-                .next()
-                .unwrap_or_else(|| stand_in.ml_key.clone());
+        (ALG_ML_DSA_65, key) => {
+            let key = match key {
+                Some(ParsedKey::MlDsa65(k)) => k.clone(),
+                _ => stand_in_ml()?,
+            };
             let signature = value
                 .filter(|v| v.len() == ML_DSA_65_SIGNATURE_LEN)
                 .and_then(|v| pq::ml_signature(&v))
                 .unwrap_or_else(|| stand_in.ml_sig.clone());
             Check::MlDsa65 {
                 mu: pq::Mu::new(&pq::ml_public_bytes(&key)),
-                key: Box::new(key),
+                key,
                 signature: Box::new(signature),
                 signer_b64: unused(),
             }
         }
-        ALG_ED25519_ML_DSA_65 => {
-            let (ed, ml) = keys
-                .filter_map(|k| pq::parse_hybrid_public(k).ok())
-                .next()
-                .unwrap_or_else(|| (stand_in.ed_key, stand_in.ml_key.clone()));
+        (ALG_ED25519_ML_DSA_65, key) => {
+            let (ed, ml) = match key {
+                Some(ParsedKey::Hybrid(ed, ml)) => (ed.clone(), ml.clone()),
+                _ => (Box::new(stand_in.ed_key), stand_in_ml()?),
+            };
             let value = value.filter(|v| v.len() == 64 + ML_DSA_65_SIGNATURE_LEN);
             let (ed_bytes, ml_bytes) = match &value {
                 Some(v) => (Some(&v[..64]), Some(&v[64..])),
@@ -292,8 +337,8 @@ fn stand_in_check(fields: &SigFields, keys: [Option<&[u8]>; 2]) -> Option<Check>
                 .and_then(pq::ml_signature)
                 .unwrap_or_else(|| stand_in.ml_sig.clone());
             Check::Hybrid {
-                ed: Box::new(ed),
-                ml: Box::new(ml),
+                ed,
+                ml,
                 ed_signature: Box::new(ed_signature),
                 ml_signature: Box::new(ml_signature),
                 prehash: Sha512::new(),
@@ -321,11 +366,6 @@ fn ed25519_verifier(
     })
 }
 
-/// `verify_strict`'s two small-order checks, as [`prepare_check`] makes them.
-pub(crate) fn ed25519_order_ok(key: &VerifyingKey, signature: &Signature) -> bool {
-    VerifyingKey::from_bytes(signature.r_bytes()).is_ok_and(|r| !r.is_weak()) && !key.is_weak()
-}
-
 /// A key and a signature of each algorithm, for the math when the caller's cannot be used:
 /// public keys from fixed seeds, and each one's real signature over a fixed message, so the
 /// math runs to its last step (a signature that failed to decode would stop it early). Their
@@ -335,7 +375,8 @@ struct StandIn {
     ed_sig: Signature,
     p256_key: P256VerifyingKey,
     p256_sig: P256Signature,
-    ml_key: pq::MlPublicKey,
+    /// The stand-in ML-DSA-65 public key as SPKI DER, decoded at each use.
+    ml_der: Vec<u8>,
     ml_sig: pq::MlSignature,
 }
 
@@ -356,12 +397,16 @@ fn stand_in() -> Option<&'static StandIn> {
             let mut mu = pq::Mu::new(&pq::ml_public_bytes(&ml_key));
             mu.update(STAND_IN_MESSAGE);
             let ml_sig = pq::ml_signature(&pq::ml_sign_mu(ml.expanded_key(), &mu.finish()))?;
+            let ml_der = {
+                use ml_dsa::pkcs8::spki::EncodePublicKey as _;
+                ml_key.to_public_key_der().ok()?.into_vec()
+            };
             Some(StandIn {
                 ed_key: ed.verifying_key(),
                 ed_sig: ed.sign(STAND_IN_MESSAGE),
                 p256_key: *p256.verifying_key(),
                 p256_sig: p256_sig.normalize_s().unwrap_or(p256_sig),
-                ml_key,
+                ml_der,
                 ml_sig,
             })
         })

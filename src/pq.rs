@@ -118,10 +118,43 @@ pub(crate) fn parse_ml_private(bytes: &[u8]) -> Option<MlSigningKey> {
     MlSigningKey::from_pkcs8_der(&der).ok()
 }
 
-/// Parse an ML-DSA-65 SPKI public key (PEM or DER).
+/// Parse an ML-DSA-65 SPKI public key (PEM or DER). This is the costly step: the key is
+/// EXPANDED (its matrix sampled and transformed), about as long as one verification.
 pub(crate) fn parse_ml_public(bytes: &[u8]) -> Option<MlPublicKey> {
+    decode_ml_public(&ml_public_der(bytes)?)
+}
+
+/// The SPKI DER of `bytes` if it is an ML-DSA-65 public key, WITHOUT expanding it (ledger
+/// #5318). Exactly the checks `VerifyingKey::from_public_key_der` makes before its
+/// infallible decode (ml-dsa 0.1's `TryFrom<SubjectPublicKeyInfoRef>`: the SPKI parses, the
+/// OID is ML-DSA-65's, there are no parameters, the key is a whole-byte bit string of
+/// 1,952 bytes), so it is `Some` exactly when [`parse_ml_public`] is.
+pub(crate) fn ml_public_der(bytes: &[u8]) -> Option<Vec<u8>> {
     let der = single_der(bytes, "PUBLIC KEY")?;
-    MlPublicKey::from_public_key_der(&der).ok()
+    ml_spki_ok(&der).then_some(der)
+}
+
+/// The checks of [`ml_public_der`] on one DER block.
+fn ml_spki_ok(der: &[u8]) -> bool {
+    use ml_dsa::pkcs8::spki::{AssociatedAlgorithmIdentifier, SubjectPublicKeyInfoRef};
+    let Ok(spki) = SubjectPublicKeyInfoRef::try_from(der) else {
+        return false;
+    };
+    spki.algorithm
+        .assert_algorithm_oid(MlDsa65::ALGORITHM_IDENTIFIER.oid)
+        .is_ok()
+        && spki.algorithm.parameters.is_none()
+        && spki
+            .subject_public_key
+            .as_bytes()
+            .is_some_and(|k| ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(k).is_ok())
+}
+
+/// Decode (and expand) an ML-DSA-65 SPKI DER block. Every expansion of a key read from
+/// outside goes through here, so the tests can count them.
+pub(crate) fn decode_ml_public(der: &[u8]) -> Option<MlPublicKey> {
+    crate::note_ml_expansion();
+    MlPublicKey::from_public_key_der(der).ok()
 }
 
 /// The DER of `bytes`: itself, or the one PEM block it holds, which must carry `label`.
@@ -175,6 +208,20 @@ pub(crate) fn parse_hybrid_private(
 /// A hybrid public key: a PEM file holding exactly two `PUBLIC KEY` blocks, one Ed25519 and
 /// one ML-DSA-65 SPKI key, in either order.
 pub(crate) fn parse_hybrid_public(bytes: &[u8]) -> Result<(VerifyingKey, MlPublicKey), String> {
+    let (ed, ml) = hybrid_public_der(bytes)?;
+    // `ml` passed the checks the decoder makes, so this always decodes.
+    let ml = decode_ml_public(&ml).ok_or_else(|| {
+        format!(
+            "not a {} public key: its ML-DSA-65 block does not decode",
+            crate::ALG_ED25519_ML_DSA_65
+        )
+    })?;
+    Ok((ed, ml))
+}
+
+/// [`parse_hybrid_public`] without expanding the ML-DSA-65 key (ledger #5318): the Ed25519
+/// key and the ML-DSA-65 block's DER, with the same errors, `Ok` exactly when it is.
+pub(crate) fn hybrid_public_der(bytes: &[u8]) -> Result<(VerifyingKey, Vec<u8>), String> {
     let blocks =
         hybrid_blocks(bytes, "PUBLIC KEY").ok_or_else(|| match crate::name_public_key(bytes) {
             Some(kind) => crate::wrong_algorithm_key(crate::ALG_ED25519_ML_DSA_65, kind),
@@ -184,17 +231,19 @@ pub(crate) fn parse_hybrid_public(bytes: &[u8]) -> Result<(VerifyingKey, MlPubli
                 crate::ALG_ED25519_ML_DSA_65
             ),
         })?;
+    // Read the blocks without expanding an ML-DSA-65 key: the caller expands the one this
+    // key uses, once (ledger #5318). The same keys accepted, the same errors.
     let mut ed = None;
     let mut ml = None;
     for der in &blocks {
         if let Ok(k) = VerifyingKey::from_public_key_der(der) {
             ed.get_or_insert(k);
-        } else if let Ok(k) = MlPublicKey::from_public_key_der(der) {
-            ml.get_or_insert(k);
+        } else if ml_spki_ok(der) {
+            ml.get_or_insert(der);
         }
     }
     match (ed, ml) {
-        (Some(ed), Some(ml)) if blocks.len() == 2 => Ok((ed, ml)),
+        (Some(ed), Some(ml)) if blocks.len() == 2 => Ok((ed, ml.clone())),
         _ => Err(format!(
             "not a {} public key: it must hold exactly one Ed25519 and one ML-DSA-65 \
              `PUBLIC KEY` block",

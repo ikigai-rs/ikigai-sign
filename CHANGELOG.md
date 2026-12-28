@@ -22,8 +22,16 @@
   signature math (no return at the signer pre-check, `sig:value` always decoded, the decoy
   or a built-in stand-in key when the key cannot be used) and then gives the default's
   answer. The default is unchanged (ledger #5318; Decision 8 (c) of the trust-set design).
+  In the mode, with no `key`, a decoy never answers `valid` (its math still runs); only a
+  `valid` verdict is cacheable; Ed25519's math runs even when `R` or the key fails the order
+  checks (also the hybrid's Ed25519 half); and each key is parsed once, with exactly one
+  ML-DSA-65 key expansion in every case of an ML-DSA-65 or hybrid graph.
 
 ### Changed
+
+- Naming an ML-DSA-65 public key in a wrong-algorithm error, and reading a hybrid key file,
+  no longer expand an ML-DSA-65 key that is not used: the same keys are accepted and the same
+  messages given, with less work.
 
 - `urn:sign:verify` declares three more optional inputs (`format`, `mode`, `decoy`) and a
   second output, `application/json`.

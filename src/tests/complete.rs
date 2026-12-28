@@ -512,3 +512,291 @@ fn key_iri(key: &[u8]) -> String {
     }
     panic!("a key the decoy space does not serve");
 }
+
+// ---- the rework of PR 40 (2026-12-27) -----------------------------------------------------
+
+/// Where [`signer_decoy_space`] serves, as the decoy of every algorithm, the key that SIGNED
+/// the graphs of [`algorithms`]: a decoy whose math verifies.
+const SIGNER_DECOY: &str = "urn:test:signer-decoy:";
+
+fn signer_decoy_space() -> ikigai_core::EndpointSpace {
+    let mut space = test_space();
+    for (alg, _, public, _, _) in algorithms() {
+        let iri = decoy_iri(SIGNER_DECOY, alg).unwrap();
+        space = space.bind(Exact::new(&iri), OwnedKey(public.into_bytes()));
+    }
+    space
+}
+
+/// Rework 1: with no `key`, the decoy is verified against but never answers `valid`, even
+/// when it is the key that signed the graph. Per algorithm, the pure function and the
+/// endpoint, text and JSON, both doors: `invalid`, with a failed signature's sentence.
+#[test]
+fn a_decoy_never_answers_valid() {
+    let msg = b"a statement";
+    let kernel = Kernel::new(Arc::new(signer_decoy_space()));
+    for (alg, private, public, _, _) in algorithms() {
+        let graph = sign_to_graph(msg, &AnySigner::parse(private.as_bytes()).unwrap()).unwrap();
+        let want = does_not_verify(alg, None);
+        // The decoy's math does verify: with it as `key`, the answer is valid.
+        assert!(crate::verify(msg, &graph, public.as_bytes())
+            .unwrap()
+            .is_valid());
+
+        let (answer, n) =
+            count(|| verify_complete(msg, &graph, None, |_| Some(public.as_bytes().to_vec())));
+        assert_eq!(answer.as_ref(), Ok(&want), "{alg}: verify_complete");
+        assert_eq!(
+            n,
+            verifications_per_check(alg),
+            "{alg}: the math still runs"
+        );
+
+        for path in [Path::Body, Path::Bytes] {
+            for format in ["text", "json"] {
+                let req = complete_request(msg, &graph, None, Some(SIGNER_DECOY), path)
+                    .with_arg("format", ArgRef::Inline(format.as_bytes().to_vec()));
+                let (answer, n) = count(|| block_on(kernel.issue(req, &Capability::root())));
+                let answer = answer.unwrap();
+                let expected = match format {
+                    "text" => want.render(),
+                    _ => want.to_json(),
+                };
+                assert_eq!(
+                    String::from_utf8(answer.bytes).unwrap(),
+                    expected,
+                    "{alg}, {format}, {path:?}"
+                );
+                assert_eq!(n, verifications_per_check(alg), "{alg}, {format}, {path:?}");
+            }
+        }
+    }
+}
+
+/// A key resource served cacheable, as a keystore under a thread serves it.
+struct CachedKey(Vec<u8>);
+
+#[async_trait]
+impl Endpoint for CachedKey {
+    async fn invoke(&self, _inv: &Invocation<'_>) -> CoreResult<Representation> {
+        Ok(
+            Representation::new(ReprType::new("application/octet-stream"), self.0.clone())
+                .cacheable(),
+        )
+    }
+}
+
+/// [`decoy_space`]'s keys, every one served cacheable.
+fn cached_decoy_kernel() -> Kernel {
+    let mut space = test_space();
+    for (alg, _, public, decoy, foreign) in algorithms() {
+        let seg = decoy_iri("", alg).unwrap();
+        for (iri, bytes) in [
+            (format!("{DECOY}{seg}"), decoy),
+            (format!("urn:test:pk:{seg}"), public),
+            (format!("urn:test:foreign:{seg}"), foreign),
+        ] {
+            space = space.bind(Exact::new(&iri), CachedKey(bytes.into_bytes()));
+        }
+    }
+    Kernel::new(Arc::new(space))
+}
+
+/// Rework 2: the cache does not undo the mode. With cacheable keys, three identical requests
+/// through one kernel make the same number of verifications in every case (only `valid` is
+/// cached in the mode). The default's cacheability is unchanged: its `invalid` verdict and
+/// the mode's `valid` one are each computed once.
+#[test]
+fn the_cache_does_not_undo_the_mode() {
+    let msg = b"a statement";
+    for (alg, private, public, decoy, foreign) in algorithms() {
+        let want = verifications_per_check(alg);
+        for path in [Path::Body, Path::Bytes] {
+            let kernel = cached_decoy_kernel();
+            for (name, graph, key, _) in timing_cases(msg, &private, &public, &decoy, &foreign) {
+                let req = complete_request(msg, &graph, key.as_deref(), Some(DECOY), path);
+                let (_, n) = count(|| {
+                    for _ in 0..3 {
+                        let _ = block_on(kernel.issue(req.clone(), &Capability::root()));
+                    }
+                });
+                assert_eq!(n, 3 * want, "{alg}, {name}, {path:?}");
+            }
+
+            // The default: a wrong value's `invalid` verdict is cached, as before.
+            let (_, graph, key, _) = timing_cases(msg, &private, &public, &decoy, &foreign)
+                .into_iter()
+                .next()
+                .unwrap();
+            let req = strip_mode(complete_request(msg, &graph, key.as_deref(), None, path));
+            let (_, n) = count(|| {
+                for _ in 0..3 {
+                    let _ = block_on(kernel.issue(req.clone(), &Capability::root()));
+                }
+            });
+            assert_eq!(n, want, "{alg}, {path:?}: the default caches its verdict");
+
+            // The mode's `valid` verdict is cached.
+            let graph = sign_to_graph(msg, &AnySigner::parse(private.as_bytes()).unwrap()).unwrap();
+            let req = complete_request(msg, &graph, Some(public.as_bytes()), Some(DECOY), path);
+            let (answers, n) = count(|| {
+                (0..3)
+                    .map(|_| block_on(kernel.issue(req.clone(), &Capability::root())).unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(
+                answers.iter().all(|a| a.bytes.starts_with(b"valid: ")),
+                "{alg}"
+            );
+            assert_eq!(n, want, "{alg}, {path:?}: the mode caches `valid`");
+        }
+    }
+}
+
+/// K1's signature over `msg` with its `R` (the first 32 bytes) replaced by `r`.
+fn ed25519_graph_with_r(msg: &[u8], private: &str, r: [u8; 32]) -> String {
+    let graph = sign_to_graph(msg, &AnySigner::parse(private.as_bytes()).unwrap()).unwrap();
+    let v = parse_sig_graph(&graph).unwrap().value_b64;
+    let mut bytes = B64.decode(&v).unwrap();
+    bytes[..32].copy_from_slice(&r);
+    graph.replace(&v, &B64.encode(&bytes))
+}
+
+/// Two `R` values `verify_strict` rejects before its math: one that is not a curve point,
+/// and one of small order (the identity, `y = 1`).
+fn bad_rs() -> [(&'static str, [u8; 32]); 2] {
+    let not_a_point = (2u8..)
+        .map(|y| {
+            let mut r = [0u8; 32];
+            r[0] = y;
+            r
+        })
+        .find(|r| VerifyingKey::from_bytes(r).is_err())
+        .unwrap();
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    assert!(VerifyingKey::from_bytes(&identity).unwrap().is_weak());
+    [
+        ("R is not a curve point", not_a_point),
+        ("R is of small order", identity),
+    ]
+}
+
+/// Rework 3: an Ed25519 `R` that fails `verify_strict`'s order checks still gets the math in
+/// the mode (the default skips it, and is counted only where its math runs); the verdict
+/// does not change. Ed25519 alone, and the hybrid's Ed25519 half.
+#[test]
+fn the_mode_does_the_ed25519_math_when_r_fails_the_order_check() {
+    let msg = b"a statement";
+    for (what, r) in bad_rs() {
+        // Ed25519.
+        let graph = ed25519_graph_with_r(msg, K1_PRIV, r);
+        let (default, n_default) = count(|| crate::verify(msg, &graph, K1_PUB.as_bytes()));
+        let (complete, n_complete) =
+            count(|| verify_complete(msg, &graph, Some(K1_PUB.as_bytes()), |_| None));
+        assert_eq!(default, complete, "{what}");
+        assert_eq!(default.unwrap().reason(), Reason::DoesNotVerify, "{what}");
+        assert_eq!((n_default, n_complete), (0, 1), "Ed25519, {what}");
+
+        let fields = parse_sig_graph(&graph).unwrap();
+        let body = |c: usize| Body::Once(Chunked(Bytes::copy_from_slice(msg), c).open());
+        let (_, n) = count(|| block_on(verify_body(body(3), &fields, K1_PUB.as_bytes())));
+        assert_eq!(n, 0, "Ed25519, {what}: the default's body path");
+        let plan = crate::complete::plan(&fields, Some(K1_PUB.as_bytes()), None);
+        let (streamed, n) = count(|| {
+            block_on(crate::complete::verify_body_complete(
+                body(3),
+                &fields,
+                plan,
+            ))
+        });
+        assert_eq!(streamed.unwrap().map_err(VerifyError), complete, "{what}");
+        assert_eq!(n, 1, "Ed25519, {what}: the mode's body path");
+
+        // The hybrid's Ed25519 half: its R replaced, the ML-DSA-65 half intact.
+        let hybrid = hybrid_priv();
+        let graph = sign_to_graph(msg, &AnySigner::parse(hybrid.as_bytes()).unwrap()).unwrap();
+        let v = parse_sig_graph(&graph).unwrap().value_b64;
+        let mut bytes = B64.decode(&v).unwrap();
+        bytes[..32].copy_from_slice(&r);
+        let graph = graph.replace(&v, &B64.encode(&bytes));
+        let key = hybrid_pub();
+        let fields = parse_sig_graph(&graph).unwrap();
+        let (default, n_default) =
+            count(|| block_on(verify_body(body(5), &fields, key.as_bytes())).unwrap());
+        let (complete, n_complete) =
+            count(|| verify_complete(msg, &graph, Some(key.as_bytes()), |_| None));
+        assert_eq!(default.map_err(VerifyError), complete, "hybrid, {what}");
+        assert!(complete
+            .unwrap()
+            .render()
+            .contains("(the Ed25519 signature fails)"));
+        assert_eq!((n_default, n_complete), (1, 2), "hybrid, {what}");
+    }
+}
+
+/// ML-DSA-65 public-key expansions `f` makes on this thread.
+fn expansions<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    ML_EXPANSIONS.with(|c| c.set(0));
+    let out = f();
+    (out, ML_EXPANSIONS.with(|c| c.get()))
+}
+
+/// Rework 4: each key is parsed once, and every case expands the same number of ML-DSA-65
+/// keys: one for an ML-DSA-65 or hybrid graph (the key the math runs against, or the
+/// stand-in), none for Ed25519 and ES256. With and without a decoy, and through the kernel.
+#[test]
+fn every_case_expands_the_same_number_of_ml_dsa_keys() {
+    let msg = b"a statement";
+    let k = decoy_kernel();
+    for (alg, private, public, decoy, foreign) in algorithms() {
+        let want = match alg {
+            ALG_ML_DSA_65 | ALG_ED25519_ML_DSA_65 => 1,
+            _ => 0,
+        };
+        for (name, graph, key, decoy_key) in timing_cases(msg, &private, &public, &decoy, &foreign)
+        {
+            let (_, n) = expansions(|| {
+                verify_complete(msg, &graph, key.as_deref(), |_| Some(decoy_key.clone()))
+            });
+            assert_eq!(n, want, "{alg}, {name}: with a decoy");
+            if key.is_some() {
+                let (_, n) = expansions(|| verify_complete(msg, &graph, key.as_deref(), |_| None));
+                assert_eq!(n, want, "{alg}, {name}: with the stand-in");
+            }
+            for path in [Path::Body, Path::Bytes] {
+                let req = complete_request(msg, &graph, key.as_deref(), Some(DECOY), path);
+                let (_, n) = expansions(|| block_on(k.issue(req, &Capability::root())));
+                assert_eq!(n, want, "{alg}, {name}: through the kernel ({path:?})");
+            }
+        }
+    }
+}
+
+/// The numbers the README gives: one parse and one verification per algorithm, in this
+/// build. Run with `cargo test --release -- --ignored --nocapture measure_costs`.
+#[test]
+#[ignore = "a measurement, not a test: run it in release"]
+fn measure_costs() {
+    use std::time::Instant;
+    let msg = b"a statement";
+    const N: u32 = 500;
+    for (alg, private, public, _, _) in algorithms() {
+        let graph = sign_to_graph(msg, &AnySigner::parse(private.as_bytes()).unwrap()).unwrap();
+        let fields = parse_sig_graph(&graph).unwrap();
+        let t = Instant::now();
+        for _ in 0..N {
+            std::hint::black_box(parse_key(alg, public.as_bytes()).unwrap());
+        }
+        let parse = t.elapsed() / N;
+        let parsed = parse_key(alg, public.as_bytes()).unwrap().unwrap();
+        let t = Instant::now();
+        for _ in 0..N {
+            let mut check = prepare_parsed(&fields, &parsed).unwrap();
+            check.update(msg);
+            std::hint::black_box(check.finish(Sha256::new_with_prefix(msg), true));
+        }
+        let verify = t.elapsed() / N;
+        println!("{alg}: parse {parse:?}, prepare and verify {verify:?}");
+    }
+}
