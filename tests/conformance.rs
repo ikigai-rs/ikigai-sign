@@ -498,7 +498,8 @@ fn a_rotated_key_is_cut_and_the_signature_recomputes() {
 /// Read by hand, then pinned: `sign` declares and serves `text/turtle`, `verify`
 /// and `jwk-thumbprint` declare and serve `text/plain` (each with a `charset`
 /// parameter the comparison ignores), `raw` `application/octet-stream` and `jwk`
-/// `application/jwk+json`.
+/// `application/jwk+json`. Since ledger #5318 `verify` declares a second face,
+/// `application/json`, served for `format=json`.
 #[test]
 fn declared_outputs_are_the_media_types_served() {
     let Keystore { kernel, .. } = keystore(&ED25519, true);
@@ -513,6 +514,15 @@ fn declared_outputs_are_the_media_types_served() {
             issue(
                 &kernel,
                 verify_request(MESSAGE, &graph),
+                &Capability::root(),
+            ),
+        ),
+        (
+            "urn:sign:verify",
+            issue(
+                &kernel,
+                verify_request(MESSAGE, &graph)
+                    .with_arg("format", ArgRef::Inline(b"json".to_vec())),
                 &Capability::root(),
             ),
         ),
@@ -557,6 +567,7 @@ fn declared_outputs_are_the_media_types_served() {
             declared.contains(&got),
             "{iri} served `{got}`, declared only {declared:?}"
         );
-        assert_eq!(declared.len(), 1, "{iri} declares exactly one face");
+        let faces = if iri == "urn:sign:verify" { 2 } else { 1 };
+        assert_eq!(declared.len(), faces, "{iri} declares {faces} face(s)");
     }
 }

@@ -16,12 +16,22 @@ how to report a barrier. It is not a conformance claim. Adapted from the
 
 This is a library: five endpoints a host binds. Everything it emits is text except the bare
 signature from `urn:sign:raw`, which is 64 bytes of binary. The text comes from `src/lib.rs`,
-`src/raw.rs` and `src/jwk.rs` and, for the encoding refusals, `src/multikey.rs`.
+`src/verdict.rs`, `src/raw.rs` and `src/jwk.rs` and, for the encoding refusals,
+`src/multikey.rs`.
 
 - **The verdict** from `urn:sign:verify`, as `text/plain` (`Verdict::render`): one line,
   `valid: signed by <base64 public key> (algorithm Ed25519)` or `invalid: <reason>`, where the
   reason is a sentence such as `content hash mismatch (signed sha256:…, got sha256:…)`,
-  `provided public key (…) is not the graph's signer (…)` or the high-S refusal.
+  `provided public key (…) is not the graph's signer (…)` or the high-S refusal. Unchanged
+  by ledger #5318, byte for byte: `tests/vector/verdicts/text.txt` pins the text answer for
+  63 cases, written from the code before that change. `mode=complete` gives the same text.
+  With `mode=complete` and no `key`, a decoy that verifies answers the failed-signature line,
+  `invalid: signature does not verify against the provided public key`, never `valid:`.
+- **The verdict as JSON** (ledger #5318), with `format=json`: one line of JSON,
+  `{"outcome":"invalid","reason":"signer-mismatch","algorithm":"Ed25519","signer":null,"text":"invalid: …"}`.
+  It is meant for programs; its `text` member is the text line above, so a host that shows
+  the JSON to a person can show `text`. `reason` is a hyphenated name (`does-not-verify`),
+  not a sentence.
 - **The signature-graph** from `urn:sign:sign`, as `text/turtle` (`render_graph`): five
   triples about one `sig:Signature` node. It is meant for machines, but people read it too.
 - **Refusals and errors**: a missing input is core's `MissingArgument` naming the input (`in`,
@@ -35,6 +45,13 @@ signature from `urn:sign:raw`, which is 64 bytes of binary. The text comes from 
   The same sentence names ML-DSA-65 and Ed25519 + ML-DSA-65 hybrid keys (since 0.7.1). An
   `invalid` hybrid verdict says which half failed: `signature does not verify against the
   provided public key (the ML-DSA-65 signature fails)`.
+  Since ledger #5318 `urn:sign:verify` also refuses its three optional arguments by name, each
+  `InvalidArgument` with a sentence saying what is accepted: `format` (`` `xml` is not a
+  format; give `text` or `json` ``), `mode` (`` `fast` is not a mode; the one mode is
+  `complete` ``) and `decoy` (`a decoy is used only with mode=complete`, or the key-IRI
+  scheme refusal, which also names the template the IRI was made from). With
+  `mode=complete` and neither `key` nor `decoy`, the refusal is `MissingArgument` naming
+  `key`.
 
 - **Bare signatures, JWKs and their refusals** (ledger #4248, `src/raw.rs` and `src/jwk.rs`).
   `urn:sign:raw` answers 64 bytes of binary (`application/octet-stream`), not text: a host
@@ -93,7 +110,11 @@ host interface, evaluate pronunciation or establish usability with assistive tec
 | Signature-graph structure and literal escaping | Pass | `src/tests.rs`: `signature_graph_parses_as_rdf_with_expected_triples`, `turtle_string_escapes_every_reserved_character` and `turtle_string_output_round_trips_through_a_turtle_parser`. Check RDF structure and escaping for fixtures, not human navigation of Turtle. |
 | Encoding refusals say what is expected | Pass | `src/multikey/tests.rs`: `every_refusal_says_what_is_expected` asserts each `MultikeyError` message starts `not ` and names the expected form; `each_malformed_value_is_refused_with_its_reason` checks which refusal each malformed value gets. Added with 0.6.2; not part of the 2026-11-12 run above. |
 | Bare-signature and JWK refusals name the capability, the key or what is expected | Pass | `cargo test --all-targets` on 2026-12-27 (rustc 1.100.1 and 1.89.0, all tests passed). `tests/raw_jwk_4248.rs`: `a_caller_without_the_raw_capability_is_denied_before_any_key_is_read` (names `urn:cap:sign:raw`), `a_key_the_host_did_not_name_is_refused_before_it_is_read` (names the key and `space_with_raw_keys`), `a_private_key_is_refused_by_the_jwk_endpoints_without_echoing_it` (says `not a public key` and what to give instead); `src/tests.rs`: `raw_refuses_a_post_quantum_key_by_name`. These check the wording is present, not that it is understood. |
-| Output media types | Pass | `tests/conformance.rs`: `declared_outputs_are_the_media_types_served` checks declared versus served types for all five endpoints (since ledger #4248); not their presentation in a host. |
+| Output media types | Pass | `tests/conformance.rs`: `declared_outputs_are_the_media_types_served` checks declared versus served types for all five endpoints (since ledger #4248), and both faces of `urn:sign:verify`, `text/plain` and `application/json` (since ledger #5318); not their presentation in a host. |
+| Verdict text unchanged by the typed verdict and the complete mode | Pass | `cargo test --all-targets` on 2026-12-27 (rustc 1.100.1 and 1.89.0, all tests passed). `src/tests/verdict.rs`: `the_text_answer_is_pinned_for_every_case` compares both paths' answers for 63 cases with `tests/vector/verdicts/text.txt`, written from the code before ledger #5318; `src/tests/complete.rs`: `the_mode_answers_exactly_what_the_default_answers` and `through_the_kernel_the_mode_answers_what_the_default_answers`. They pin the bytes, not how the text reads. |
+| JSON verdict carries the outcome, the reason and the text line | Pass | `src/tests/complete.rs`: `the_json_face_is_the_typed_verdict` and `the_typed_verdict_agrees_with_the_text_for_every_case` (parsed with `serde_json` 1). Checks the members and that `text` is the text answer, not how a host presents JSON. |
+| A decoy never reads as a valid verdict | Pass | `src/tests/complete.rs`: `a_decoy_never_answers_valid` asserts, per algorithm, on both paths, that the text answer is the failed-signature line and the JSON answer has `"outcome":"invalid"` and `"reason":"does-not-verify"`. Checks the bytes, not how a person reads them. |
+| New verify arguments refused by name | Pass | `src/tests/complete.rs`: `the_new_arguments_are_refused_by_name` asserts the typed error names `format`, `mode`, `decoy` or `key`, and that the decoy refusals mention `mode=complete` or the scheme. Not whether the sentences are understood. |
 | Complete output review for color, control sequences and markup | Blocked | Historical source review recorded 2026-10-31 was not a test and is not repeated by CI. No comprehensive output audit, including input-derived and dependency-provided text, was run for this update. |
 | Browser presentation and manual keyboard | Blocked | No host browser or terminal interface was exercised and no person performed a keyboard pass in this update. The library supplies no interactive interface to test on its own. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker was run; no host rendering or checker is configured in this repository. Rust correctness tests do not replace this check. |
@@ -144,3 +165,5 @@ through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-si
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record current main test evidence and explicit blocked checks; clarify coverage limits and retain dated source-review limitations. |
 | 2026-12-27 | Add the bare signature, the JWK, the thumbprint and their refusals (ledger #4248). |
+| 2026-12-27 | Add the JSON verdict, the refusals of `format`, `mode` and `decoy`, and the pin of the text verdict (ledger #5318). |
+| 2026-12-27 | A decoy with no `key` answers the failed-signature line, never `valid:` (ledger #5318, rework). |

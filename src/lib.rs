@@ -115,6 +115,31 @@
 //!
 //! Keys stay where they were: resolved through the kernel, read here, never answered.
 //!
+//! ## The typed verdict and the complete-work mode (ledger #5318)
+//!
+//! **The typed verdict.** [`verify`] is the verification as a pure function: it answers a
+//! [`Verdict`] carrying the [`Outcome`], the [`Reason`] and the graph's `sig:algorithm`, so a
+//! program reads `verdict.is_valid()` instead of comparing a text prefix.
+//! [`Verdict::render`] is the `text/plain` answer, unchanged by a byte
+//! (`tests/vector/verdicts/text.txt` pins it). On the endpoint, `format=json` answers the same
+//! verdict as one JSON object ([`MEDIA_VERDICT_JSON`], [`Verdict::to_json`]).
+//!
+//! **The complete-work mode.** By default verification stops as soon as the answer is known:
+//! at a `sig:signer` that is not the key given, a `sig:value` that does not decode, a key of
+//! another algorithm. A caller who can time it can tell those apart, which matters to a trust
+//! check that answers all of them with one sentence (Decision 8 of the trust-set design,
+//! `docs/design/trust-set.md` in `ikigai-rs/ikigai-runtime`). With `mode=complete` (or
+//! [`verify_complete`]) every graph of an algorithm this module verifies costs the same
+//! signature verification: one, or two for the hybrid (one per half). It does not return at
+//! the signer pre-check, always decodes `sig:value`, and when the key cannot be used for the
+//! graph's algorithm (absent, of another algorithm, unreadable, unresolved) it verifies
+//! against the **decoy** for that algorithm: the key at [`decoy_iri`]`(decoy, algorithm)`,
+//! where `decoy` is the template the caller passes, or a built-in stand-in when there is
+//! none. A value that does not decode is replaced, for the math only, by a stand-in signature
+//! of the right shape. Then it answers **exactly what the default answers**, verdict or
+//! error, and with no `key` a decoy never answers `valid`. Only its `valid` verdicts are
+//! cacheable. The default does not change. What the mode does not even out is in the README.
+//!
 //! ## Multibase, Multikey and `did:key` (since 0.6.2)
 //!
 //! [`multikey`] holds the encodings Data Integrity proofs and `did:key` put around an Ed25519
@@ -136,10 +161,15 @@
 
 #![forbid(unsafe_code)]
 
+mod complete;
 pub mod jwk;
 pub mod multikey;
 mod pq;
 mod raw;
+pub mod verdict;
+
+pub use complete::{decoy_iri, verify_complete, MODE_COMPLETE};
+pub use verdict::{Outcome, Reason, Verdict, VerifyError, MEDIA_VERDICT_JSON};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -621,7 +651,7 @@ fn name_public_key(bytes: &[u8]) -> Option<&'static str> {
         Some("an Ed25519")
     } else if p256_public(bytes).is_ok() {
         Some("a P-256 (ES256)")
-    } else if pq::parse_ml_public(bytes).is_some() {
+    } else if pq::ml_public_der(bytes).is_some() {
         Some("an ML-DSA-65")
     } else {
         None
@@ -1006,30 +1036,21 @@ fn parse_sig_graph(turtle: &str) -> Result<SigFields, String> {
     })
 }
 
-/// The outcome of a verification: a clear valid/invalid verdict with a reason.
-enum Verdict {
-    Valid {
-        algorithm: String,
-        signer_b64: String,
-    },
-    Invalid {
-        reason: String,
-    },
-}
-
-impl Verdict {
-    /// The `text/plain` rendering — `valid: …` / `invalid: …`.
-    fn render(&self) -> String {
-        match self {
-            Verdict::Valid {
-                algorithm,
-                signer_b64,
-            } => {
-                format!("valid: signed by {signer_b64} (algorithm {algorithm})\n")
-            }
-            Verdict::Invalid { reason } => format!("invalid: {reason}\n"),
-        }
-    }
+/// Verify `message` against a signature-graph (Turtle) with an SPKI public key (PEM or DER),
+/// without a kernel: what `urn:sign:verify` concludes, as a typed [`Verdict`] (ledger #5318).
+/// [`Verdict::render`] is the endpoint's text answer, byte for byte. A signature that does not
+/// check out is an `Ok` invalid verdict; an `Err` is a graph or key too malformed to verify
+/// with, its text the endpoint's error without the `urn:sign:verify: ` prefix.
+///
+/// Pure: no kernel, no I/O, no clock. See [`verify_complete`] for the mode that always does
+/// the signature math.
+pub fn verify(
+    message: &[u8],
+    signature_graph: &str,
+    public_key: &[u8],
+) -> Result<Verdict, VerifyError> {
+    let fields = parse_sig_graph(signature_graph).map_err(VerifyError)?;
+    verify_message(message, &fields, public_key).map_err(VerifyError)
 }
 
 /// Verify `message` against a parsed signature-graph, using the caller's `key` bytes. Dispatch
@@ -1049,15 +1070,10 @@ fn verify_message(message: &[u8], fields: &SigFields, key_bytes: &[u8]) -> Resul
     let recomputed = content_hash_hex(message);
     let signed_hex = match content_hash_sha256_hex(&fields.content_hash) {
         Ok(hex) => hex,
-        Err(tag) => return Ok(unsupported_hash_verdict(tag)),
+        Err(tag) => return Ok(unsupported_hash_verdict(&fields.algorithm, tag)),
     };
     if recomputed != signed_hex {
-        return Ok(Verdict::Invalid {
-            reason: format!(
-                "content hash mismatch (signed {}, got {HASH_ALG_SHA256}:{recomputed})",
-                fields.content_hash
-            ),
-        });
+        return Ok(content_hash_mismatch(fields, &recomputed));
     }
 
     match fields.algorithm.as_str() {
@@ -1066,40 +1082,82 @@ fn verify_message(message: &[u8], fields: &SigFields, key_bytes: &[u8]) -> Resul
         ALG_ML_DSA_65 | ALG_ED25519_ML_DSA_65 => {
             let mut check = prepare_check(fields, key_bytes)?;
             check.update(message);
-            Ok(check.finish())
+            Ok(check.finish(Sha256::new_with_prefix(message), false))
         }
         other => Ok(unsupported_algorithm_verdict(other)),
     }
 }
 
+/// The verdict on bytes whose SHA-256 (`recomputed`, hex) is not the graph's.
+fn content_hash_mismatch(fields: &SigFields, recomputed: &str) -> Verdict {
+    Verdict::invalid(
+        &fields.algorithm,
+        Reason::ContentHashMismatch,
+        format!(
+            "content hash mismatch (signed {}, got {HASH_ALG_SHA256}:{recomputed})",
+            fields.content_hash
+        ),
+    )
+}
+
 /// The verdict on a `sig:contentHash` whose digest tag this module does not compute.
-fn unsupported_hash_verdict(tag: &str) -> Verdict {
-    Verdict::Invalid {
-        reason: format!(
+fn unsupported_hash_verdict(algorithm: &str, tag: &str) -> Verdict {
+    Verdict::invalid(
+        algorithm,
+        Reason::UnsupportedContentHash,
+        format!(
             "unsupported content-hash algorithm `{tag}` in sig:contentHash (this module \
              computes {HASH_ALG_SHA256}); refusing to assume it is {HASH_ALG_SHA256}"
         ),
-    }
+    )
 }
 
 /// The verdict on a `sig:algorithm` this module does not verify.
 fn unsupported_algorithm_verdict(algorithm: &str) -> Verdict {
-    Verdict::Invalid {
-        reason: format!(
+    Verdict::invalid(
+        algorithm,
+        Reason::UnsupportedAlgorithm,
+        format!(
             "unsupported algorithm `{algorithm}` (this module verifies {ALG_ED25519}, {ALG_ES256}, \
              {ALG_ML_DSA_65} and {ALG_ED25519_ML_DSA_65})"
         ),
-    }
+    )
 }
 
 /// The verdict on a high-S ES256 signature (see [`verify_es256`]).
 fn high_s_verdict() -> Verdict {
-    Verdict::Invalid {
-        reason: "high-S ES256 signature: s is in the upper half of the group order, the \
-                 non-canonical twin of a low-S signature; this module admits exactly one valid \
-                 signature per (message, key) and accepts only the low-S form"
+    Verdict::invalid(
+        ALG_ES256,
+        Reason::HighS,
+        "high-S ES256 signature: s is in the upper half of the group order, the \
+         non-canonical twin of a low-S signature; this module admits exactly one valid \
+         signature per (message, key) and accepts only the low-S form"
             .to_string(),
-    }
+    )
+}
+
+/// The verdict on a signature that does not verify against the key (`which` names the
+/// hybrid's failing half or halves).
+fn does_not_verify(algorithm: &str, which: Option<&str>) -> Verdict {
+    let sentence = match which {
+        None => DOES_NOT_VERIFY.to_string(),
+        Some(which) => format!("{DOES_NOT_VERIFY} (the {which} signature fails)"),
+    };
+    Verdict::invalid(algorithm, Reason::DoesNotVerify, sentence)
+}
+
+/// Count one signature verification (a hybrid makes two), for the tests that pin how much
+/// work each answer costs (ledger #5318). Nothing outside the tests reads it.
+fn note_verification() {
+    #[cfg(test)]
+    tests::VERIFICATIONS.with(|c| c.set(c.get() + 1));
+}
+
+/// Count one expansion of an ML-DSA-65 public key read from outside (ledger #5318), for the
+/// tests that pin it. Nothing outside the tests reads it.
+pub(crate) fn note_ml_expansion() {
+    #[cfg(test)]
+    tests::ML_EXPANSIONS.with(|c| c.set(c.get() + 1));
 }
 
 /// A `sig:signer` pre-check: if the graph names a signer and it differs from `provided`, the
@@ -1107,11 +1165,11 @@ fn high_s_verdict() -> Verdict {
 /// less legibly). `None` if it matches or is absent.
 fn signer_mismatch(fields: &SigFields, provided: &str) -> Option<Verdict> {
     match &fields.signer_b64 {
-        Some(embedded) if embedded != provided => Some(Verdict::Invalid {
-            reason: format!(
-                "provided public key ({provided}) is not the graph's signer ({embedded})"
-            ),
-        }),
+        Some(embedded) if embedded != provided => Some(Verdict::invalid(
+            &fields.algorithm,
+            Reason::SignerMismatch,
+            format!("provided public key ({provided}) is not the graph's signer ({embedded})"),
+        )),
         _ => None,
     }
 }
@@ -1133,14 +1191,9 @@ fn verify_ed25519(message: &[u8], fields: &SigFields, key_bytes: &[u8]) -> Resul
     // keys — a hole that lets a forged signature validate almost any message, minting a bogus
     // `urn:sign:` node.
     // `verify_strict` rejects small-order `A`/`R`; S-scalar canonicity is enforced by `from_slice`.
-    Ok(match key.verify_strict(message, &signature) {
-        Ok(()) => Verdict::Valid {
-            algorithm: ALG_ED25519.to_string(),
-            signer_b64: provided,
-        },
-        Err(_) => Verdict::Invalid {
-            reason: DOES_NOT_VERIFY.to_string(),
-        },
+    Ok(match verify_strict_counted(&key, message, &signature) {
+        true => Verdict::valid(ALG_ED25519, provided),
+        false => does_not_verify(ALG_ED25519, None),
     })
 }
 
@@ -1165,14 +1218,10 @@ fn verify_es256(message: &[u8], fields: &SigFields, key_bytes: &[u8]) -> Result<
     if signature.normalize_s().is_some() {
         return Ok(high_s_verdict());
     }
+    note_verification();
     Ok(match key.verify(message, &signature) {
-        Ok(()) => Verdict::Valid {
-            algorithm: ALG_ES256.to_string(),
-            signer_b64: provided,
-        },
-        Err(_) => Verdict::Invalid {
-            reason: DOES_NOT_VERIFY.to_string(),
-        },
+        Ok(()) => Verdict::valid(ALG_ES256, provided),
+        Err(_) => does_not_verify(ALG_ES256, None),
     })
 }
 
@@ -1449,20 +1498,67 @@ enum Check {
     Decided(Verdict),
 }
 
+/// `verify_strict`, counted only when it reaches its math: it returns first when `R` does not
+/// decompress or `R` or the key is of small order.
+fn verify_strict_counted(key: &VerifyingKey, message: &[u8], signature: &Signature) -> bool {
+    if ed25519_order_ok(key, signature) {
+        note_verification();
+    }
+    key.verify_strict(message, signature).is_ok()
+}
+
+/// `verify_strict`'s small-order checks: `R` decompresses, and neither `R` nor the key is of
+/// small order.
+pub(crate) fn ed25519_order_ok(key: &VerifyingKey, signature: &Signature) -> bool {
+    VerifyingKey::from_bytes(signature.r_bytes()).is_ok_and(|r| !r.is_weak()) && !key.is_weak()
+}
+
 /// The same failure text as [`verify_ed25519`] and [`verify_es256`].
 const DOES_NOT_VERIFY: &str = "signature does not verify against the provided public key";
 
 /// Set up the check for `fields` and `key_bytes`: [`verify_ed25519`] / [`verify_es256`] up to
 /// the point where they read the message, with the same errors in the same order.
 fn prepare_check(fields: &SigFields, key_bytes: &[u8]) -> Result<Check, String> {
-    let does_not_verify = || {
-        Check::Decided(Verdict::Invalid {
-            reason: DOES_NOT_VERIFY.to_string(),
-        })
-    };
-    match fields.algorithm.as_str() {
-        ALG_ED25519 => {
-            let key = parse_ed25519_public(key_bytes)?;
+    match parse_key(&fields.algorithm, key_bytes)? {
+        Some(key) => prepare_parsed(fields, &key),
+        None => Ok(Check::Decided(unsupported_algorithm_verdict(
+            &fields.algorithm,
+        ))),
+    }
+}
+
+/// A public key parsed for one `sig:algorithm`, so the complete mode parses each key ONCE
+/// (ledger #5318) and reuses it for the check and for the math.
+#[derive(Clone)]
+pub(crate) enum ParsedKey {
+    Ed25519(VerifyingKey),
+    Es256(Box<P256VerifyingKey>),
+    MlDsa65(Box<pq::MlPublicKey>),
+    Hybrid(Box<VerifyingKey>, Box<pq::MlPublicKey>),
+}
+
+/// Parse `key_bytes` for `algorithm`, with the errors [`verify_message`] gives, in its order.
+/// `Ok(None)` for an algorithm this module does not verify (no key is parsed for it).
+pub(crate) fn parse_key(algorithm: &str, key_bytes: &[u8]) -> Result<Option<ParsedKey>, String> {
+    Ok(Some(match algorithm {
+        ALG_ED25519 => ParsedKey::Ed25519(parse_ed25519_public(key_bytes)?),
+        ALG_ES256 => ParsedKey::Es256(Box::new(parse_p256_public(key_bytes)?)),
+        ALG_ML_DSA_65 => ParsedKey::MlDsa65(Box::new(parse_ml_dsa_65_public(key_bytes)?)),
+        ALG_ED25519_ML_DSA_65 => {
+            let (ed, ml) = pq::parse_hybrid_public(key_bytes)?;
+            ParsedKey::Hybrid(Box::new(ed), Box::new(ml))
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// [`prepare_check`] after the key was parsed: the signer pre-check, the value's decoding,
+/// the algorithm's own checks, with the same errors and verdicts.
+pub(crate) fn prepare_parsed(fields: &SigFields, key: &ParsedKey) -> Result<Check, String> {
+    let does_not_verify = || Check::Decided(does_not_verify(&fields.algorithm, None));
+    match key {
+        ParsedKey::Ed25519(key) => {
+            let key = *key;
             let provided = ed25519_signer_b64(&key);
             if let Some(v) = signer_mismatch(fields, &provided) {
                 return Ok(Check::Decided(v));
@@ -1487,8 +1583,8 @@ fn prepare_check(fields: &SigFields, key_bytes: &[u8]) -> Result<Check, String> 
                 Err(_) => Ok(does_not_verify()),
             }
         }
-        ALG_ES256 => {
-            let key = parse_p256_public(key_bytes)?;
+        ParsedKey::Es256(key) => {
+            let key = **key;
             let provided = p256_signer_b64(&key)?;
             if let Some(v) = signer_mismatch(fields, &provided) {
                 return Ok(Check::Decided(v));
@@ -1507,8 +1603,8 @@ fn prepare_check(fields: &SigFields, key_bytes: &[u8]) -> Result<Check, String> 
                 signer_b64: provided,
             })
         }
-        ALG_ML_DSA_65 => {
-            let key = parse_ml_dsa_65_public(key_bytes)?;
+        ParsedKey::MlDsa65(key) => {
+            let key = key.clone();
             let pk = pq::ml_public_bytes(&key);
             let provided = B64.encode(&pk);
             if let Some(v) = signer_mismatch(fields, &provided) {
@@ -1520,14 +1616,14 @@ fn prepare_check(fields: &SigFields, key_bytes: &[u8]) -> Result<Check, String> 
                 return Ok(does_not_verify());
             };
             Ok(Check::MlDsa65 {
-                key: Box::new(key),
+                key,
                 signature: Box::new(signature),
                 mu: pq::Mu::new(&pk),
                 signer_b64: provided,
             })
         }
-        ALG_ED25519_ML_DSA_65 => {
-            let (ed, ml) = pq::parse_hybrid_public(key_bytes)?;
+        ParsedKey::Hybrid(ed, ml) => {
+            let (ed, ml) = (ed.clone(), ml.clone());
             let provided = B64.encode(pq::hybrid_public_bytes(&ed, &ml));
             if let Some(v) = signer_mismatch(fields, &provided) {
                 return Ok(Check::Decided(v));
@@ -1544,52 +1640,82 @@ fn prepare_check(fields: &SigFields, key_bytes: &[u8]) -> Result<Check, String> 
                 return Ok(does_not_verify());
             };
             Ok(Check::Hybrid {
-                ed: Box::new(ed),
-                ml: Box::new(ml),
+                ed,
+                ml,
                 ed_signature: Box::new(ed_signature),
                 ml_signature: Box::new(ml_signature),
                 prehash: Sha512::new(),
                 signer_b64: provided,
             })
         }
-        other => Ok(Check::Decided(unsupported_algorithm_verdict(other))),
     }
 }
 
 impl Check {
-    /// Feed a chunk of the message to a post-quantum check (the others are fed in
-    /// [`verify_body`]).
+    /// Feed a chunk of the message to the check. ES256 reads none: its digest is the
+    /// message's SHA-256, which the caller computes for `sig:contentHash` anyway and hands to
+    /// [`finish`](Self::finish).
     fn update(&mut self, chunk: &[u8]) {
         match self {
+            Check::Ed25519 { verifier, .. } => verifier.update(chunk),
             Check::MlDsa65 { mu, .. } => mu.update(chunk),
             Check::Hybrid { prehash, .. } => prehash.update(chunk),
-            _ => {}
+            Check::Es256 { .. } | Check::Decided(_) => {}
         }
     }
 
-    /// The verdict of a post-quantum check, once the whole message was fed. Strict like the
-    /// other two: the hybrid is `valid` only if BOTH halves verify (Ed25519 by
-    /// `verify_strict`), and an `invalid` verdict says which half failed.
-    fn finish(self) -> Verdict {
-        let failed = |which: &str| Verdict::Invalid {
-            reason: format!("{DOES_NOT_VERIFY} (the {which} signature fails)"),
-        };
+    /// The verdict, once the whole message was fed; `digest` is its SHA-256. Strict on every
+    /// algorithm: Ed25519 as `verify_strict`, ES256 low-S only, and the hybrid is `valid`
+    /// only if BOTH halves verify (Ed25519 by `verify_strict`), an `invalid` hybrid verdict
+    /// saying which half failed.
+    ///
+    /// `complete` is the complete-work mode (ledger #5318): every signature verification is
+    /// made even when `verify_strict`'s small-order checks already failed, and the results
+    /// are combined after. The verdict is the same either way.
+    pub(crate) fn finish(self, digest: Sha256, complete: bool) -> Verdict {
         match self {
             Check::Decided(verdict) => verdict,
+            Check::Ed25519 {
+                verifier,
+                order_ok,
+                signer_b64,
+            } => {
+                let math = || {
+                    note_verification();
+                    verifier.finalize_and_verify().is_ok()
+                };
+                let ok = match complete {
+                    true => math() & order_ok,
+                    false => order_ok && math(),
+                };
+                match ok {
+                    true => Verdict::valid(ALG_ED25519, signer_b64),
+                    false => does_not_verify(ALG_ED25519, None),
+                }
+            }
+            Check::Es256 {
+                key,
+                signature,
+                signer_b64,
+            } => {
+                note_verification();
+                match key.verify_digest(digest, &signature) {
+                    Ok(()) => Verdict::valid(ALG_ES256, signer_b64),
+                    Err(_) => does_not_verify(ALG_ES256, None),
+                }
+            }
             Check::MlDsa65 {
                 key,
                 signature,
                 mu,
                 signer_b64,
-            } => match key.verify_mu(&mu.finish(), &signature) {
-                true => Verdict::Valid {
-                    algorithm: ALG_ML_DSA_65.to_string(),
-                    signer_b64,
-                },
-                false => Verdict::Invalid {
-                    reason: DOES_NOT_VERIFY.to_string(),
-                },
-            },
+            } => {
+                note_verification();
+                match key.verify_mu(&mu.finish(), &signature) {
+                    true => Verdict::valid(ALG_ML_DSA_65, signer_b64),
+                    false => does_not_verify(ALG_ML_DSA_65, None),
+                }
+            }
             Check::Hybrid {
                 ed,
                 ml,
@@ -1599,22 +1725,26 @@ impl Check {
                 signer_b64,
             } => {
                 let m = pq::hybrid_message(prehash);
-                let ed_ok = ed.verify_strict(&m, &ed_signature).is_ok();
+                let ed_ok = match complete {
+                    // `verify_strict` is the small-order checks, then `verify`'s math; split,
+                    // so the math runs whatever the checks say.
+                    true => {
+                        note_verification();
+                        let math = ed.verify(&m, &ed_signature).is_ok();
+                        math & ed25519_order_ok(&ed, &ed_signature)
+                    }
+                    false => verify_strict_counted(&ed, &m, &ed_signature),
+                };
+                note_verification();
                 let ml_ok = ml.verify_with_context(&m, &[], &ml_signature);
+                let failed = |which| does_not_verify(ALG_ED25519_ML_DSA_65, Some(which));
                 match (ed_ok, ml_ok) {
-                    (true, true) => Verdict::Valid {
-                        algorithm: ALG_ED25519_ML_DSA_65.to_string(),
-                        signer_b64,
-                    },
+                    (true, true) => Verdict::valid(ALG_ED25519_ML_DSA_65, signer_b64),
                     (false, true) => failed("Ed25519"),
                     (true, false) => failed("ML-DSA-65"),
                     (false, false) => failed("Ed25519 and the ML-DSA-65"),
                 }
             }
-            // Ed25519 and ES256 are finished in `verify_body`; never reached.
-            Check::Ed25519 { .. } | Check::Es256 { .. } => Verdict::Invalid {
-                reason: DOES_NOT_VERIFY.to_string(),
-            },
         }
     }
 }
@@ -1635,59 +1765,24 @@ async fn verify_body(
 ) -> CoreResult<Result<Verdict, String>> {
     let signed_hex = match content_hash_sha256_hex(&fields.content_hash) {
         Ok(hex) => hex,
-        Err(tag) => return Ok(Ok(unsupported_hash_verdict(tag))),
+        Err(tag) => return Ok(Ok(unsupported_hash_verdict(&fields.algorithm, tag))),
     };
     let mut check = prepare_check(fields, key_bytes);
 
     let mut digest = Sha256::new();
     read_pass(message, |chunk| {
         digest.update(chunk);
-        match &mut check {
-            Ok(Check::Ed25519 { verifier, .. }) => verifier.update(chunk),
-            Ok(pq) => pq.update(chunk),
-            Err(_) => {}
+        if let Ok(check) = &mut check {
+            check.update(chunk);
         }
     })
     .await?;
 
     let recomputed = to_hex(&digest.clone().finalize());
     if recomputed != signed_hex {
-        return Ok(Ok(Verdict::Invalid {
-            reason: format!(
-                "content hash mismatch (signed {}, got {HASH_ALG_SHA256}:{recomputed})",
-                fields.content_hash
-            ),
-        }));
+        return Ok(Ok(content_hash_mismatch(fields, &recomputed)));
     }
-    Ok(check.map(|check| match check {
-        pq @ (Check::Decided(_) | Check::MlDsa65 { .. } | Check::Hybrid { .. }) => pq.finish(),
-        Check::Ed25519 {
-            verifier,
-            order_ok,
-            signer_b64,
-        } => match order_ok && verifier.finalize_and_verify().is_ok() {
-            true => Verdict::Valid {
-                algorithm: ALG_ED25519.to_string(),
-                signer_b64,
-            },
-            false => Verdict::Invalid {
-                reason: DOES_NOT_VERIFY.to_string(),
-            },
-        },
-        Check::Es256 {
-            key,
-            signature,
-            signer_b64,
-        } => match key.verify_digest(digest, &signature) {
-            Ok(()) => Verdict::Valid {
-                algorithm: ALG_ES256.to_string(),
-                signer_b64,
-            },
-            Err(_) => Verdict::Invalid {
-                reason: DOES_NOT_VERIFY.to_string(),
-            },
-        },
-    }))
+    Ok(check.map(|check| check.finish(digest, false)))
 }
 
 // =====================================================================================
@@ -1906,22 +2001,36 @@ struct Verify;
 #[async_trait]
 impl Endpoint for Verify {
     async fn invoke(&self, inv: &Invocation<'_>) -> CoreResult<Representation> {
+        let options = VerifyOptions::read(inv)?;
         let message = read_bytes(inv, &["in"])?;
         let sig_turtle = read_str(inv, &["sig", "content"])?;
         let fields = parse_sig_graph(sig_turtle)
             .map_err(|e| CoreError::Endpoint(format!("urn:sign:verify: {e}")))?;
 
-        let key_repr = resolve_key(inv, "urn:sign:verify").await?;
-        let verdict = verify_message(message, &fields, &key_repr.bytes)
-            .map_err(|e| CoreError::Endpoint(format!("urn:sign:verify: {e}")))?;
+        let verdict = match &options.complete {
+            None => {
+                let key_repr = resolve_key(inv, "urn:sign:verify").await?;
+                verify_message(message, &fields, &key_repr.bytes)
+            }
+            Some(decoy) => {
+                let keys = CompleteKeys::resolve(inv, &fields, decoy.as_deref()).await?;
+                let plan = complete::plan(&fields, keys.key.as_deref(), keys.decoy.as_deref());
+                let answer = complete::verify_message_complete(message, &fields, plan);
+                keys.unresolved.map_or(Ok(()), Err)?;
+                answer
+            }
+        }
+        .map_err(|e| CoreError::Endpoint(format!("urn:sign:verify: {e}")))?;
 
-        Ok(Representation::new(
-            ReprType::new(MEDIA_PLAIN).with_param("charset", "utf-8"),
-            verdict.render().into_bytes(),
-        )
-        // Pure function of (bytes, sig-graph, key); the key folds in its freshness via
-        // `inv.source`. Deterministic ⇒ cacheable.
-        .cacheable())
+        let (repr_type, bytes) = options.answer(&verdict);
+        let repr = Representation::new(repr_type, bytes);
+        // Pure function of (bytes, sig-graph, key, and in the complete mode the decoy);
+        // each key folds in its freshness via `inv.issue`. Deterministic ⇒ cacheable, but
+        // see `options.cacheable`.
+        Ok(match options.cacheable(&verdict) {
+            true => repr.cacheable(),
+            false => repr,
+        })
     }
 
     /// The body path (ledger #2285): `in` as a body in any of its forms, hashed and verified
@@ -1930,21 +2039,33 @@ impl Endpoint for Verify {
     /// (`OverBudget` past it, never a shorter graph). The verdict, the refusals and their
     /// order are [`invoke`](Endpoint::invoke)'s for the same inline inputs.
     async fn invoke_body(&self, inv: &Invocation<'_>) -> CoreResult<Representation<Body>> {
+        let options = VerifyOptions::read(inv)?;
         let (_, message) = read_body(inv, &["in"]).await?;
         let sig_turtle = read_text(inv, &["sig", "content"]).await?;
         let fields = parse_sig_graph(&sig_turtle)
             .map_err(|e| CoreError::Endpoint(format!("urn:sign:verify: {e}")))?;
 
-        let key_repr = resolve_key(inv, "urn:sign:verify").await?;
-        let verdict = verify_body(message, &fields, &key_repr.bytes)
-            .await?
-            .map_err(|e| CoreError::Endpoint(format!("urn:sign:verify: {e}")))?;
+        let verdict = match &options.complete {
+            None => {
+                let key_repr = resolve_key(inv, "urn:sign:verify").await?;
+                verify_body(message, &fields, &key_repr.bytes).await?
+            }
+            Some(decoy) => {
+                let keys = CompleteKeys::resolve(inv, &fields, decoy.as_deref()).await?;
+                let plan = complete::plan(&fields, keys.key.as_deref(), keys.decoy.as_deref());
+                let answer = complete::verify_body_complete(message, &fields, plan).await?;
+                keys.unresolved.map_or(Ok(()), Err)?;
+                answer
+            }
+        }
+        .map_err(|e| CoreError::Endpoint(format!("urn:sign:verify: {e}")))?;
 
-        Ok(Representation::from_body(
-            ReprType::new(MEDIA_PLAIN).with_param("charset", "utf-8"),
-            verdict.render().into_bytes(),
-        )
-        .cacheable())
+        let (repr_type, bytes) = options.answer(&verdict);
+        let repr = Representation::from_body(repr_type, bytes);
+        Ok(match options.cacheable(&verdict) {
+            true => repr.cacheable(),
+            false => repr,
+        })
     }
 
     fn name(&self) -> &str {
@@ -1997,13 +2118,205 @@ impl Endpoint for Verify {
                     .summary(
                         "URI (urn: or file: only) of the SPKI PUBLIC key resource (PEM or DER) \
                          of the graph's sig:algorithm — Ed25519 or P-256 (ES256) — resolved \
-                         through the kernel",
+                         through the kernel. Required, except that it may be left out with \
+                         mode=complete and a `decoy`",
                     )
                     .class(RDFS_RESOURCE),
             )
+            .input(
+                ArgSpec::new("format")
+                    .summary(
+                        "the answer's form: `text` (the default, text/plain, `valid: …` or \
+                         `invalid: …`) or `json` (application/json: outcome, reason, \
+                         algorithm, signer and the text line)",
+                    )
+                    .class(XSD_STRING)
+                    .one_of([FORMAT_TEXT, FORMAT_JSON])
+                    .optional(),
+            )
+            .input(
+                ArgSpec::new("mode")
+                    .summary(
+                        "`complete`: always do the signature math, whatever is wrong (a \
+                         different signer, a value that does not decode, a key of another \
+                         algorithm), then give the default's answer; the default stops early",
+                    )
+                    .class(XSD_STRING)
+                    .one_of([MODE_COMPLETE])
+                    .optional(),
+            )
+            .input(
+                ArgSpec::new("decoy")
+                    .summary(
+                        "with mode=complete only: a key IRI template (urn: or file:); the \
+                         decoy public key for the graph's algorithm is the template followed \
+                         by `ed25519`, `es256`, `ml-dsa-65` or `ed25519+ml-dsa-65`, used when \
+                         `key` is absent or cannot be used. With mode=complete and a decoy, \
+                         `key` may be left out: the math then runs against the decoy, which \
+                         never answers valid. With `key` given, a decoy that does not resolve \
+                         falls back to the built-in stand-in, and a graph whose sig:algorithm \
+                         is unsupported still costs one resolution of `key`. In this mode only \
+                         a valid verdict is cacheable",
+                    )
+                    .class(XSD_STRING)
+                    .optional(),
+            )
             .output(MEDIA_PLAIN)
+            .output(MEDIA_VERDICT_JSON)
             .fails(FailureClass::OverBudget)
             .fails(FailureClass::Unknown)
+    }
+}
+
+/// `format=text`, the default: the `text/plain` verdict line.
+const FORMAT_TEXT: &str = "text";
+/// `format=json`: the verdict as [`Verdict::to_json`].
+const FORMAT_JSON: &str = "json";
+
+/// `urn:sign:verify`'s optional arguments (ledger #5318), read and checked before anything
+/// else, so a malformed one is refused the same way whatever the other inputs are.
+struct VerifyOptions {
+    /// `format=json`.
+    json: bool,
+    /// `mode=complete`, with the `decoy` template if one was given.
+    complete: Option<Option<String>>,
+}
+
+impl VerifyOptions {
+    fn read(inv: &Invocation<'_>) -> CoreResult<VerifyOptions> {
+        let invalid = |name: &str, detail: String| CoreError::InvalidArgument {
+            name: name.to_string(),
+            detail: format!("urn:sign:verify: {detail}"),
+        };
+        let json = match inv.optional_str("format")? {
+            None | Some(FORMAT_TEXT) => false,
+            Some(FORMAT_JSON) => true,
+            Some(other) => {
+                return Err(invalid(
+                    "format",
+                    format!("`{other}` is not a format; give `{FORMAT_TEXT}` or `{FORMAT_JSON}`"),
+                ))
+            }
+        };
+        let complete = match inv.optional_str("mode")? {
+            None => false,
+            Some(MODE_COMPLETE) => true,
+            Some(other) => {
+                return Err(invalid(
+                    "mode",
+                    format!("`{other}` is not a mode; the one mode is `{MODE_COMPLETE}`"),
+                ))
+            }
+        };
+        let decoy = inv.optional_str("decoy")?.map(str::to_string);
+        if let Some(template) = &decoy {
+            if !complete {
+                return Err(invalid(
+                    "decoy",
+                    format!("a decoy is used only with mode={MODE_COMPLETE}"),
+                ));
+            }
+            // The template must make a key IRI under every algorithm's segment; checking one
+            // checks them all (the segments add no character that could change the scheme).
+            let example = complete::decoy_iri(template, ALG_ED25519).unwrap_or_default();
+            key_request(&example, "decoy", template, "urn:sign:verify")?;
+        }
+        Ok(VerifyOptions {
+            json,
+            complete: complete.then_some(decoy),
+        })
+    }
+
+    /// Whether the answer may be cached. By default, always. In the complete mode only a
+    /// `valid` verdict is (ledger #5318): a cached `invalid` answer would come back without
+    /// the math, so a repeated request would time the difference the mode evens out (which
+    /// signers are known). Errors are never cached.
+    fn cacheable(&self, verdict: &Verdict) -> bool {
+        self.complete.is_none() || verdict.is_valid()
+    }
+
+    /// The answer's media type and bytes for `verdict`.
+    fn answer(&self, verdict: &Verdict) -> (ReprType, Vec<u8>) {
+        match self.json {
+            false => (
+                ReprType::new(MEDIA_PLAIN).with_param("charset", "utf-8"),
+                verdict.render().into_bytes(),
+            ),
+            true => (
+                ReprType::new(MEDIA_VERDICT_JSON),
+                verdict.to_json().into_bytes(),
+            ),
+        }
+    }
+}
+
+/// The keys the complete mode verifies with, resolved through the kernel.
+struct CompleteKeys {
+    /// The `key` argument's bytes, if it was given and resolved.
+    key: Option<Vec<u8>>,
+    /// The decoy for the graph's algorithm, if it was needed and resolved.
+    decoy: Option<Vec<u8>>,
+    /// The resolution error the answer is, given only after the math: the key's, or with no
+    /// key the decoy's. The default answers it at once, with no math.
+    unresolved: Option<CoreError>,
+}
+
+impl CompleteKeys {
+    async fn resolve(
+        inv: &Invocation<'_>,
+        fields: &SigFields,
+        template: Option<&str>,
+    ) -> CoreResult<CompleteKeys> {
+        const IRI: &str = "urn:sign:verify";
+        // A missing or malformed `key` is refused at once, as by default: it is the caller's
+        // own input, and the same whatever key it would name.
+        let key_given = inv.request.args.contains_key("key");
+        if !key_given && template.is_none() {
+            return Err(CoreError::MissingArgument("key".to_string()));
+        }
+        let mut unresolved = None;
+        let key = match key_given {
+            false => None,
+            true => {
+                let request = key_request(inv.inline_str("key")?, "key", "", IRI)?;
+                match inv.issue(request).await {
+                    Ok(repr) => Some(repr.bytes),
+                    Err(e) => {
+                        unresolved = Some(e);
+                        None
+                    }
+                }
+            }
+        };
+        let decoy = match template {
+            Some(template)
+                if unresolved.is_some()
+                    || complete::needs_decoy(&fields.algorithm, key.as_deref()) =>
+            {
+                match complete::decoy_iri(template, &fields.algorithm) {
+                    None => None,
+                    Some(iri) => {
+                        match inv.issue(key_request(&iri, "decoy", template, IRI)?).await {
+                            Ok(repr) => Some(repr.bytes),
+                            Err(e) => {
+                                // With a key, the key's answer stands; the math falls back to
+                                // the stand-in. With none, the decoy's failure is the answer.
+                                if !key_given {
+                                    unresolved.get_or_insert(e);
+                                }
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+        Ok(CompleteKeys {
+            key,
+            decoy,
+            unresolved,
+        })
     }
 }
 
@@ -2083,9 +2396,21 @@ async fn resolve_key(inv: &Invocation<'_>, iri: &str) -> CoreResult<Representati
     // Core's typed refusal, unchanged: `MissingArgument` when `key` is absent, `InvalidArgument`
     // when it is not an inline UTF-8 value.
     let key_uri = inv.inline_str("key")?;
+    inv.issue(key_request(key_uri, "key", "", iri)?).await
+}
+
+/// The request that resolves the key IRI `key_uri`, given in (or, for a decoy, made from)
+/// the argument `name`, after [`resolve_key`]'s checks: it parses, and its scheme is one of
+/// [`KEY_SCHEMES`]. `given` is the argument's own value when it is not `key_uri` itself
+/// (a decoy template); refusals name it.
+fn key_request(key_uri: &str, name: &str, given: &str, iri: &str) -> CoreResult<Request> {
+    let shown = match given {
+        "" => format!("`{key_uri}`"),
+        template => format!("`{key_uri}` (from the template `{template}`)"),
+    };
     let key_iri = Iri::parse(key_uri).map_err(|e| CoreError::InvalidArgument {
-        name: "key".to_string(),
-        detail: format!("{iri}: bad key IRI `{key_uri}`: {e}"),
+        name: name.to_string(),
+        detail: format!("{iri}: bad key IRI {shown}: {e}"),
     })?;
     // An allowlist, checked BEFORE anything is resolved: a host that binds an http(s) endpoint
     // would otherwise fetch a private key (on `sign`) or a public key (on the OPEN `verify`)
@@ -2093,14 +2418,14 @@ async fn resolve_key(inv: &Invocation<'_>, iri: &str) -> CoreResult<Representati
     let scheme = key_uri.split_once(':').map_or("", |(scheme, _)| scheme);
     if !KEY_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
         return Err(CoreError::InvalidArgument {
-            name: "key".to_string(),
+            name: name.to_string(),
             detail: format!(
-                "{iri}: key IRI `{key_uri}` uses the `{scheme}:` scheme; a key resolves only \
+                "{iri}: key IRI {shown} uses the `{scheme}:` scheme; a key resolves only \
                  from `urn:` or `file:` (http(s) is not a key transport)"
             ),
         });
     }
-    inv.issue(Request::new(Verb::Source, key_iri)).await
+    Ok(Request::new(Verb::Source, key_iri))
 }
 
 #[cfg(test)]

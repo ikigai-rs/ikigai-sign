@@ -7,6 +7,12 @@ use futures::executor::block_on;
 use ikigai_core::{ArgRef, Capability, Kernel, Resolution, Scope, Space};
 use std::sync::Arc;
 
+std::thread_local! {
+    /// Signature verifications made on this thread (see `note_verification`).
+    pub(crate) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ML_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Two real Ed25519 keypairs, generated with `openssl genpkey -algorithm ed25519` (PKCS8
 // private + SPKI public, PEM). k2 is the "wrong key" for the tamper tests. Embedding fixed
 // keys keeps the tests deterministic and needs no RNG in this (keygen-free) crate.
@@ -1199,9 +1205,9 @@ fn fields_with_signer(signer: Option<&str>) -> SigFields {
 fn signer_mismatch_reports_a_different_embedded_signer() {
     let v = signer_mismatch(&fields_with_signer(Some("AAAA")), "BBBB");
     assert!(
-        matches!(&v, Some(Verdict::Invalid { reason })
-            if reason.contains("not the graph's signer")
-                && reason.contains("AAAA") && reason.contains("BBBB")),
+        matches!(&v, Some(v) if v.reason() == Reason::SignerMismatch
+            && v.detail().contains("not the graph's signer")
+                && v.detail().contains("AAAA") && v.detail().contains("BBBB")),
         "got {:?}",
         v.map(|v| v.render())
     );
@@ -1233,7 +1239,7 @@ fn verifying_with_a_key_other_than_the_graphs_signer_says_so() {
     let fields = parse_sig_graph(&es_graph).unwrap();
     let r = verify_message(msg, &fields, &other_pub).unwrap();
     assert!(
-        matches!(&r, Verdict::Invalid { reason } if reason.contains("not the graph's signer")),
+        r.reason() == Reason::SignerMismatch && r.detail().contains("not the graph's signer"),
         "got {}",
         r.render()
     );
@@ -2218,3 +2224,5 @@ fn graphs_written_by_v0_7_0_still_verify() {
         );
     }
 }
+mod complete;
+mod verdict;
